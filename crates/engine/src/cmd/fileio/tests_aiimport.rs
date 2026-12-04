@@ -82,6 +82,60 @@ fn an_illustrator_ai_file_opens_from_its_editing_data() {
     assert_ne!(names(&s.doc().unwrap().doc.layers), ["Art", "Hidden"]);
 }
 
+/// The sample `.ai` with its private data `private` cut into streams of `size` bytes, each
+/// deflated on its own, and `content` more in its page's content stream dictionary.
+fn deflated_streams(private: &[u8], size: usize, content: &str) -> Vec<u8> {
+    let parts: Vec<Vec<u8>> = private
+        .chunks(size)
+        .map(|part| {
+            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            e.write_all(part).unwrap();
+            e.finish().unwrap()
+        })
+        .collect();
+    let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    ai::ai_with_parts(&parts, ai::page_pdf(), content, "/Filter /FlateDecode ")
+}
+
+/// A `.ai` whose private data streams are cut inside the compression's marker and inside the
+/// compressed data opens with its layers.
+#[test]
+fn ai_private_data_cut_anywhere_opens_with_its_layers() {
+    let private = compressed(&ai::sample_data());
+    for size in [7, 1000] {
+        let mut s = Session::new();
+        let r = open(&mut s, "art.ai", &deflated_streams(&private, size, ""), json!({})).unwrap();
+        assert!(r["warnings"].as_array().unwrap().iter().all(|w| !w.as_str().unwrap().contains("weren't read")), "{r}");
+        check_sample(&s);
+    }
+}
+
+/// A `.ai` whose private data streams hold more than 256 MiB, once their own compression is undone,
+/// opens with its layers when the editing data they hold is within the limit on it, also when its
+/// PDF part can't be read (#4366): the streams are read one after the other as the data is
+/// decoded, without a limit of their own.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn ai_private_data_past_256_mib_opens_with_its_layers() {
+    let data = ai::sample_data();
+    let at = data.windows(13).position(|w| w == b"%%PageTrailer").unwrap();
+    // A comment line the reader skips, so the data stays valid while it grows past 256 MiB.
+    let mut program = Vec::with_capacity(data.len() + (257 << 20));
+    program.extend_from_slice(&data[..at]);
+    program.push(b'%');
+    program.resize(at + (257 << 20), b'x');
+    program.push(b'\n');
+    program.extend_from_slice(&data[at..]);
+    for content in ["", REFUSED_CONTENT] {
+        let file = deflated_streams(&program, 64 << 20, content);
+        assert!(file.len() < 4 << 20, "the filler deflates");
+        let mut s = Session::new();
+        let r = open(&mut s, "art.ai", &file, json!({})).unwrap();
+        assert!(r["warnings"].as_array().unwrap().iter().all(|w| !w.as_str().unwrap().contains("weren't read")), "{content}: {r}");
+        check_sample(&s);
+    }
+}
+
 /// Opening a `.ai` or a PDF whose PDF part reads, or a `.ai` saved without PDF compatibility,
 /// reads and checks the file once, on any thread, for the document it may carry, its pages, its
 /// editing data and its File Info, with pages picked or not.
@@ -411,6 +465,114 @@ fn a_swatch_library_in_a_ai_file_without_layers_loads_its_palette() {
     assert!(doc.is_ok(), "{doc:?}");
     let sky = s.doc().unwrap().doc.swatch("Sky").map(|w| w.paint.clone());
     assert!(matches!(sky, Some(vectorcraft_color::Paint::Gradient(_))), "{sky:?}");
+}
+
+/// A `.ai` swatch library (a palette and no layers) holding White, the gradient Sky and, in the
+/// color group Textures, the swatch Tiles of the 4 pt pattern Dots, whose square is painted with
+/// `square` (a color operator), a color the palette doesn't list.
+fn textures_library(square: &str) -> Vec<u8> {
+    let dots = format!("%AI3_BeginPattern: (Dots)\n(Dots) 0 0 4 4\n%_{square}\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n");
+    let gradient =
+        "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_0 0 0 0 1 1 1 2 1 6 50 0 Bs\n%_0 0 0 1 0 0 0 2 0.5 6 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let palette = "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0 1 1 1 Xa\n(White)\nPc\nBb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n(Sky)\nPc\n\
+                   1 (Textures) 1 Pg\n(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n(Tiles)\nPc\nPB\n%AI5_EndPalette\n";
+    let data = ai::editing_data(200.0, 100.0, &format!("{dots}{gradient}{palette}"));
+    ai::ai(&compressed(data.as_bytes()), "1 0 0 rg 10 50 30 40 re f")
+}
+
+/// `swatch.library.load` of `file` named `name` → its library id.
+fn load_library(s: &mut Session, name: &str, file: &[u8]) -> Value {
+    let p = json!({"dataBase64": vectorcraft_format::base64_encode(file), "name": name});
+    s.execute("swatch.library.load", &p).unwrap()["library"].clone()
+}
+
+/// Other Library… on a `.ai` swatch library lists its colors, gradients and pattern swatches in its
+/// order and color groups, and adding the pattern swatch makes a pattern swatch with the pattern's
+/// tile and art in the document, in the library's color group, not the pattern's colors.
+#[test]
+fn a_swatch_library_in_a_ai_file_lists_and_adds_its_pattern_swatches() {
+    let mut s = Session::new();
+    let id = load_library(&mut s, "textures.ai", &textures_library("0 0 0 1 k"));
+    let lib = s.execute("swatch.library.get", &json!({"library": id})).unwrap();
+    let kinds: Vec<(&str, &str, Option<&str>)> =
+        lib["swatches"].as_array().unwrap().iter().map(|w| (w["name"].as_str().unwrap(), w["kind"].as_str().unwrap(), w["group"].as_str())).collect();
+    assert_eq!(kinds, [("White", "color", None), ("Sky", "gradient", None), ("Tiles", "pattern", Some("Textures"))], "{lib}");
+    assert_eq!(lib["swatches"][2]["pattern"], json!("Dots"), "{lib}");
+    // The library panel draws the pattern from the file it came from; a copy of the swatch isn't its own.
+    let (_, library) = crate::cmd::swatchlib::library(&s, id.as_str().unwrap()).unwrap();
+    let tiles = library.iter().find(|w| w.name == "Tiles").unwrap();
+    assert!(crate::cmd::swatchlib::pattern_source(&s, tiles).is_some_and(|d| d.pattern("Dots").is_some()));
+    assert!(crate::cmd::swatchlib::pattern_source(&s, &tiles.clone()).is_none());
+
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let r = s.execute("swatch.library.add", &json!({"library": id, "names": ["Textures"]})).unwrap();
+    assert_eq!(r["added"], json!(["Tiles"]), "{r}");
+    let doc = &s.doc().unwrap().doc;
+    let dots = doc.pattern("Dots").expect("the pattern comes with its swatch");
+    assert_eq!((dots.tile.width(), dots.tile.height()), (4.0, 4.0));
+    assert_eq!(dots.art.len(), 1, "{:?}", dots.art);
+    let textures = doc.swatch_groups.iter().find(|g| g.name == "Textures").expect("the color group comes too");
+    let tiles: Vec<_> = textures.swatches.iter().map(|w| (w.name.as_str(), &w.paint)).collect();
+    assert!(matches!(tiles[..], [("Tiles", vectorcraft_color::Paint::Pattern { pattern, .. })] if pattern == "Dots"), "{tiles:?}");
+    // Added again, the swatch the document has is used.
+    let again = s.execute("swatch.library.add", &json!({"library": id, "names": ["Tiles"]})).unwrap();
+    assert_eq!((again["added"].clone(), again["existing"].clone()), (json!([]), json!(["Tiles"])), "{again}");
+}
+
+/// A pattern swatch of a `.ai` library whose pattern paints with a color the library doesn't list
+/// still comes in with that color in its art.
+#[test]
+fn a_pattern_from_a_ai_library_keeps_a_color_the_library_lacks() {
+    let mut s = Session::new();
+    let id = load_library(&mut s, "textures.ai", &textures_library("0 0.5 1 0 k"));
+    let lib = s.execute("swatch.library.get", &json!({"library": id})).unwrap();
+    let names: Vec<&str> = lib["swatches"].as_array().unwrap().iter().map(|w| w["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["White", "Sky", "Tiles"], "the pattern's color isn't listed: {lib}");
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("swatch.library.add", &json!({"library": id, "names": ["Tiles"]})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let art = &doc.pattern("Dots").unwrap().art;
+    let fill = art.first().and_then(|n| n.appearance.fill()).map(|f| f.paint.color());
+    assert_eq!(fill, Some(Some(vectorcraft_color::Color::cmyk(0.0, 0.5, 1.0, 0.0))), "{art:?}");
+    // Copy to User Defined would write a .vcswatches file, which can't hold the pattern swatch: it is
+    // refused, writes nothing and leaves the library loaded.
+    let dir = std::env::temp_dir().join(format!("vc-pattern-copy-{}", std::process::id()));
+    s.swatch_libraries.set_user_dir(Some(dir.to_string_lossy().to_string()));
+    let e = s.execute("swatch.library.copyToUser", &json!({"library": id})).unwrap_err().to_string();
+    assert!(e.contains("`textures` has pattern swatches"), "{e}");
+    assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none(), "nothing written");
+    assert!(s.execute("swatch.library.get", &json!({"library": id})).is_ok());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A `.ai` file without a palette of its own, and a document with no swatches, are refused as
+/// swatch libraries with a message, not listed as the default swatches or as an empty library. A
+/// damaged `.ai` is refused with the reader's error, and none of them is listed. A library file
+/// with no swatches loads as an empty library.
+#[test]
+fn swatch_library_documents_without_swatches_or_damaged_are_refused() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.edit("Clear", |d, _| {
+        d.swatches.clear();
+        d.swatch_groups.clear();
+        Ok(())
+    })
+    .unwrap();
+    let b64 = s.execute("document.serialize", &json!({})).unwrap()["dataBase64"].as_str().unwrap().to_string();
+    let e = s.execute("swatch.library.load", &json!({"dataBase64": b64, "name": "Bare.vectorcraft"})).unwrap_err().to_string();
+    assert!(e.contains("`Bare.vectorcraft` has no swatches of its own"), "{e}");
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", &format!("0 0 0 1 k\n{}f\n", ai::rect(10.0, 50.0, 40.0, 90.0))));
+    let p = json!({"dataBase64": vectorcraft_format::base64_encode(&ai::ai(&compressed(data.as_bytes()), "1 0 0 rg 10 50 30 40 re f")), "name": "art.ai"});
+    let e = s.execute("swatch.library.load", &p).unwrap_err().to_string();
+    assert!(e.contains("`art.ai` has no swatches of its own"), "{e}");
+    let damaged = json!({"data": "%PDF-1.4\n%damaged\n", "name": "damaged.ai"});
+    assert!(s.execute("swatch.library.load", &damaged).is_err());
+    let list = s.execute("swatch.library.list", &json!({})).unwrap();
+    assert!(list["libraries"].as_array().unwrap().iter().all(|l| l["category"] != "loaded"), "{list}");
+    // A library file without swatches still loads, as an empty library.
+    let r = s.execute("swatch.library.load", &json!({"data": "GIMP Palette\nName: Empty\n#\n", "name": "Empty.gpl"})).unwrap();
+    assert_eq!(r["count"], json!(0), "{r}");
 }
 
 /// Other Library… on a `.ai` graphic style library (art styles, their list and no layers) gives the
@@ -2071,4 +2233,111 @@ fn an_illustrator_ai_file_opens_with_its_layers_closed() {
     let r = open(&mut s, "again.ai", &bytes, json!({})).unwrap();
     assert_eq!(r["restored"], json!(true), "{r}");
     assert_eq!(open_rows(&s).1, ["Art", "Hidden"]);
+}
+
+/// A `.ai` whose layer `Art` holds one line of type, `Hamburg`, that its text document sets in the
+/// font of PostScript name `name` (a font record without a version), and whose PDF part sets it in
+/// a subset of that font that gives each character the width `width` gives it, in thousandths of an
+/// em. With `square`, the layer and the page have a gray square too. The editing copy's artboard is
+/// 200 × 100 pt, and the page `page_width` × 100.
+fn type_in_copy_ai(name: &str, square: bool, page_width: f64, width: impl Fn(char) -> f64) -> Vec<u8> {
+    let story = "Hamburg";
+    let n = story.chars().count() + 1;
+    let document = format!(
+        "/0 << /1 << /0 [ << /0 << /0 << /0 ({name}) >> >> >> ] >> /8 << /0 [ << /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 0 0 ] >> >> >> ] >> >>\n\
+         /1 << /1 [ << /0 << /0 ({story}\r) /5 << /0 [ << /0 << /0 << /0 () /5 << /0 0 >> /6 0 >> >> /1 {n} >> ] >> \
+         /6 << /0 [ << /0 << /0 << /0 () /5 0 /6 << /0 0 /1 10.0 >> >> >> /1 {n} >> ] >> >> \
+         /1 << /0 [ << /0 0 >> ] /2 [ << /99 /PC /6 [ << /99 /F /0 << /0 [ 8105.5 8176.5 ] >> /6 [ << /99 /R /6 [ << /99 /R /6 [ << /99 /L /6 [ \
+         << /99 /S /0 << /0 [ 0.0 0.0 ] >> /15 << /0 {n} >> >> ] >> ] >> ] >> ] >> ] >> ] >> >> ] /2 << /1 12.0 >> >>\n"
+    );
+    let lines: Vec<String> = ascii85(document.as_bytes()).as_bytes().chunks(60).map(|c| format!("%{}", String::from_utf8_lossy(c))).collect();
+    let text = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let (art, drawn) =
+        if square { (format!("0.5 g\n{}f\n{text}", ai::rect(120.0, 20.0, 160.0, 60.0)), "0.5 g 120 20 40 40 re f ") } else { (text.to_string(), "") };
+    let body = format!(
+        "%AI3_TemplateBox: 100 50 100 50\n{}%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument\n",
+        ai::layer("Art", &art),
+        lines.join("\n")
+    );
+    let data = ai::editing_data(200.0, 100.0, &body);
+    let widths: Vec<String> = (32u8..=126).map(char::from).map(|c| if story.contains(c) { width(c).to_string() } else { "0".into() }).collect();
+    let page = PdfPage {
+        resources: format!(
+            "/Font << /F1 << /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+{name} /FirstChar 32 /Widths [{}] /Encoding /WinAnsiEncoding >> >>",
+            widths.join(" ")
+        ),
+        entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {} 0 R /NumBlock 1 >> >> >>", first_extra(1)),
+        // A page that is only type, with its art box, isn't a placeholder.
+        art: Some([0.0, 0.0, page_width, 100.0]),
+        ..PdfPage::new(page_width, 100.0, &format!("{drawn}BT /F1 10 Tf 14 65 Td ({story}) Tj ET"))
+    };
+    pdf_with(&[page], &[&format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len())], None)
+}
+
+/// Type from the text document of a `.ai` whose font record keeps no version, where two installed
+/// copies of the font share its PostScript name, family and style and differ in their widths, is
+/// set in the copy that sets its characters at the widths the file's PDF part gives them: whether
+/// its layers open alone, with the PDF part imported, or from the editing copy alone because the PDF
+/// part is only type (read after the layers alone, on a page of another size, were not used).
+#[test]
+fn type_from_the_text_document_takes_the_copy_its_pdf_part_sets_it_in() {
+    let (db, width) = (vectorcraft_text::FontDb::global(), install_width_copies("Pagewtest Ink", "PagewtestInk-Regular"));
+    let trim = LoadOptions { crop: vectorcraft_pdf::CropTo::Trim, ..Default::default() };
+    // (a square beside the type, the page's width, the options, whether the PDF part is imported)
+    let cases = [
+        (true, 200.0, &LoadOptions::default(), false),
+        (true, 200.0, &trim, true),
+        (false, 200.0, &LoadOptions::default(), false),
+        (false, 200.0, &trim, true),
+        (false, 260.0, &LoadOptions::default(), true),
+    ];
+    for (square, page_width, opts, imported) in cases {
+        let file = type_in_copy_ai("PagewtestInk-Regular", square, page_width, &width);
+        let before = vectorcraft_pdf::imports_of(&file);
+        let loaded = load_with("copies.ai", &file, opts).unwrap();
+        let case = format!("square {square}, page {page_width}, {:?}: {:?}", opts.crop, loaded.warnings);
+        assert!(loaded.editing_data, "{case}");
+        assert_eq!(vectorcraft_pdf::imports_of(&file) > before, imported, "{case}");
+        let art = loaded.doc.layers[0].children().unwrap();
+        assert_eq!(art.len(), 1 + usize::from(square), "{case}");
+        let Some(NodeKind::Text(t)) = art.iter().map(|n| &n.kind).find(|k| matches!(k, NodeKind::Text(_))) else { panic!("type: {case}") };
+        assert_eq!(t.plain_text(), "Hamburg");
+        assert_eq!(db.style_face(&t.runs[0].style).unwrap().version, "1.1", "{case}");
+    }
+}
+
+/// Installs two copies of family `family` and PostScript name `name`: Inter as version 1.0, loaded
+/// first, and Source Sans 3 as 1.1, whose advances (thousandths of an em) the returned function gives.
+fn install_width_copies(family: &str, name: &str) -> impl Fn(char) -> f64 + use<> {
+    let db = vectorcraft_text::FontDb::global();
+    for (inter, version) in [(true, "1.0"), (false, "1.1")] {
+        let font = vectorcraft_text::test_fonts::named_copy(inter, (family, "Regular", version, name)).unwrap();
+        assert_eq!(db.add_font(font), 1);
+    }
+    let newer = db.postscript_faces(name).into_iter().find(|f| f.version == "1.1").unwrap();
+    move |c: char| newer.advance(newer.glyph_for(c)) * 1000.0 / newer.units_per_em()
+}
+
+/// Type the PDF part's widths set in the second copy of its font is saved as `.ai` with that
+/// copy's version in its font record, so it opens in the same copy again, from the editing copy
+/// alone as from the whole file.
+#[test]
+fn type_in_the_copy_its_pdf_part_sets_comes_back_in_it_from_a_save() {
+    let (db, width) = (vectorcraft_text::FontDb::global(), install_width_copies("Pagewrt Ink", "PagewrtInk-Regular"));
+    let mut s = Session::new();
+    let r = open(&mut s, "copies.ai", &type_in_copy_ai("PagewrtInk-Regular", true, 200.0, &width), json!({})).unwrap();
+    let saved = s.execute("file.saveCopy", &json!({"format": "ai"})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+    let versions = |doc: &vectorcraft_doc::Document| -> Vec<String> {
+        let art = doc.layers[0].children().unwrap();
+        art.iter()
+            .filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(db.style_face(&t.runs[0].style).unwrap().version.clone()) } else { None })
+            .collect()
+    };
+    assert_eq!(versions(&s.doc().unwrap().doc), ["1.1"], "{r}");
+    let loaded = load_with("saved.ai", &bytes, &LoadOptions { native: false, ..Default::default() }).unwrap();
+    assert!(loaded.editing_data, "{:?}", loaded.warnings);
+    assert_eq!(versions(&loaded.doc), ["1.1"], "{:?}", loaded.warnings);
+    let private = vectorcraft_pdf::illustrator_data(&bytes, None).unwrap();
+    assert_eq!(versions(&vectorcraft_eps::ai_alone(&private).unwrap().0), ["1.1"]);
 }

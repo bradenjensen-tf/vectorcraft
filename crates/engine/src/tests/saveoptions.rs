@@ -720,7 +720,11 @@ fn ai_embedded_json_has_rounded_floats() {
     assert!(!json_text.contains("20.987654321"), "unrounded Y coordinate in native JSON");
     assert!(!json_text.contains("80.555555555"), "unrounded X coordinate in native JSON");
     assert!(!json_text.contains("30.777777777"), "unrounded Y coordinate in native JSON");
-    assert!(json_text.contains("10.1235") || json_text.contains("10.1234"), "expected rounded X in PDF-compatible .ai: {}", &json_text[..200.min(json_text.len())]);
+    assert!(
+        json_text.contains("10.1235") || json_text.contains("10.1234"),
+        "expected rounded X in PDF-compatible .ai: {}",
+        &json_text[..200.min(json_text.len())]
+    );
 }
 
 #[test]

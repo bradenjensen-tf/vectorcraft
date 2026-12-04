@@ -191,10 +191,14 @@ fn rasterize(
     let symbols = doc.symbol_boxes().quick();
     r.stamp += 1;
     let px_rect = Rect::new(0.0, 0.0, w as f64, h as f64);
+    // A tile drawn for a proof that preserves the colors' numbers shows its images through that
+    // proof too.
+    let plates = crate::proof::ink_plate_lut(ink, doc);
     for o in def.offsets_covering(region) {
         let v = view * def.instance_xf(o);
         let frame = Frame {
             mt: false,
+            patch: None,
             doc,
             symbols: &symbols,
             view: v,
@@ -203,7 +207,7 @@ fn rasterize(
             opts: &opts,
             ink,
             output: v,
-            plates: None,
+            plates: plates.as_deref(),
         };
         for a in &def.art {
             r.draw_arc(&mut ctx, &frame, a);
@@ -335,7 +339,7 @@ pub fn render_pattern_swatch(doc: &Document, name: &str, size: u32) -> Option<Re
     let region = Rect::from_center_size((w / 2.0, h / 2.0), (side, side));
     let px = size.clamp(1, 1024) as u16;
     let (pm, _) = with_tile_renderer(|r| rasterize(r, doc, def, region, (px, px), Ink::Display, false))?;
-    Some(Rendered { width: px as u32, height: px as u32, pixels: pm.data_as_u8_slice().to_vec() })
+    Some(Rendered { width: px as u32, height: px as u32, pixels: crate::group::into_bytes(pm) })
 }
 
 impl Renderer {

@@ -445,11 +445,13 @@ fn each_copys_shadow_on_type_expands_as_the_canvas_draws_it() {
     let shadow = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
     run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow}));
     run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 200, "scaleV": 200, "moveV": 80, "copies": 1}}));
-    let before = render(&s);
-    if !(0..100u32).any(|y| (0..200u32).any(|x| before.pixel(x, y) == [255, 0, 0, 255])) {
+    let style = vectorcraft_doc::text::CharStyle::default();
+    if vectorcraft_text::FontDb::global().face(&style.font_family, &style.font_style).is_none() {
         eprintln!("skipped: built without a font that draws the type");
         return;
     }
+    let before = render(&s);
+    assert!((0..100u32).any(|y| (0..200u32).any(|x| before.pixel(x, y) == [255, 0, 0, 255])), "the type draws in red");
     // The rightmost red pixel of the copy, below the type, and 38 pt right of it the copy's shadow.
     let red =
         (100..200u32).flat_map(|y| (0..200u32).map(move |x| (x, y))).filter(|&(x, y)| before.pixel(x, y) == [255, 0, 0, 255]).max_by_key(|p| p.0);
@@ -1555,6 +1557,28 @@ fn a_random_brush_in_the_tile_art_draws_every_tile_alike() {
         expand_to_tiles(&mut s);
         assert_eq!(differing(&before, &render(&s), 64), 0, "turned {turned}: every tile as on the canvas");
     }
+}
+
+#[test]
+fn a_path_set_to_random_by_its_own_brush_options_draws_every_tile_alike() {
+    // The brush scatters at fixed values; the tile path's own settings (Options of Selected
+    // Object) make it scatter at random, so the expanded tiles must still match the canvas.
+    let mut s = session();
+    let tile = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 12, "height": 12}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+    run(&mut s, "brush.apply", json!({"name": "Confetti"}));
+    run(&mut s, "brush.options", json!({"name": "Confetti", "params": {"modes": ["fixed", "fixed", "fixed", "fixed"]}}));
+    run(&mut s, "brush.objectOptions", json!({"ids": [tile], "params": {"modes": ["random", "random", "random", "random"]}}));
+    run(&mut s, "object.pattern.make", json!({"ids": [tile], "name": "Confetti", "width": 60, "height": 60, "edit": false}));
+    run(&mut s, "select.set", json!({"ids": [tile]}));
+    run(&mut s, "edit.clear", json!({}));
+    run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 160, "height": 160}));
+    run(&mut s, "paint.setFill", json!({"swatch": "Confetti"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let before = render(&s);
+    expand_to_tiles(&mut s);
+    assert_eq!(differing(&before, &render(&s), 64), 0, "every tile as on the canvas");
 }
 
 #[test]

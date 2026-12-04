@@ -1,5 +1,5 @@
 //! DXF export through the commands: options, artboards, selection, images, and the formats that
-//! can't be written (DWG, PageMaker).
+//! can't be written (DWG, which opens, and PageMaker).
 
 use serde_json::{Value, json};
 
@@ -114,6 +114,24 @@ fn use_artboards_writes_one_drawing_per_artboard() {
     assert!(s.execute("document.export", &json!({"format": "dxf", "artboard": 5})).is_err());
     let e = s.execute("document.export", &json!({"format": "dxf", "range": "1-2"})).unwrap_err().to_string();
     assert!(e.contains("useArtboards"), "{e}");
+}
+
+#[test]
+fn each_artboard_s_drawing_is_the_drawing_of_that_artboard_alone() {
+    let mut s = two_boards();
+    // A second rectangle on the second artboard, so the two drawings differ.
+    let second = s.doc().unwrap().doc.artboards[1].rect.x0;
+    s.execute("shape.rectangle", &json!({"x": second + 50.0, "y": 50, "width": 20, "height": 20})).unwrap();
+    let r = s.execute("document.export", &json!({"format": "dxf", "useArtboards": true, "unit": "pt"})).unwrap();
+    let files = r["files"].as_array().unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let o = dxf::options(&json!({"unit": "pt"})).unwrap();
+    assert_eq!(files.len(), doc.artboards.len());
+    assert_ne!(b64(&files[0]), b64(&files[1]));
+    for (f, board) in files.iter().zip(&doc.artboards) {
+        let alone = vectorcraft_cad::export(doc, &vectorcraft_cad::DxfOptions { region: board.rect, crop: true, ..o.clone() }).unwrap();
+        assert_eq!(b64(f), alone.bytes, "{}", f["name"]);
+    }
 }
 
 #[test]
@@ -275,7 +293,7 @@ fn formats_list_dxf_and_what_can_not_be_written() {
     }
     assert!(r["writable"].as_array().unwrap().contains(&json!("dxf")));
     let unsupported: Vec<&str> = r["unsupported"].as_array().unwrap().iter().map(|u| u["id"].as_str().unwrap()).collect();
-    assert_eq!(unsupported, ["dwg", "pmd"]);
+    assert_eq!(unsupported, ["pmd"]);
 }
 
 #[test]
@@ -283,7 +301,7 @@ fn dwg_and_pagemaker_say_what_to_use_instead() {
     let mut s = two_boards();
     for p in [json!({"format": "dwg"}), json!({"path": "/tmp/plan.DWG"})] {
         let e = s.execute("document.export", &p).unwrap_err().to_string();
-        assert!(e.contains("DWG is not available") && e.contains("DXF"), "{p}: {e}");
+        assert!(e.contains("DWG files open but can't be written") && e.contains("export DXF instead"), "{p}: {e}");
     }
     // PICT opens; it isn't written.
     let e = s.execute("document.export", &json!({"format": "pict"})).unwrap_err().to_string();
@@ -297,7 +315,8 @@ fn dwg_and_pagemaker_say_what_to_use_instead() {
         .execute("document.open", &json!({"name": "site.dwg", "dataBase64": vectorcraft_format::base64_encode(b"AC1032\0\0")}))
         .unwrap_err()
         .to_string();
-    assert!(e.contains("DWG is not available"), "{e}");
+    // A DWG that can't be converted says so (DWG drawings open: see tests_dwgimport).
+    assert!(e.contains("DWG"), "{e}");
     let e = s
         .execute("document.open", &json!({"name": "brochure.PMD", "dataBase64": vectorcraft_format::base64_encode(b"PageMaker")}))
         .unwrap_err()

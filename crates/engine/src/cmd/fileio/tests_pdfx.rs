@@ -175,6 +175,227 @@ fn a_pdfx_file_that_leaves_out_the_document_bleed_warns() {
     assert!(!left_out(&warnings), "{warnings:?}");
 }
 
+/// A 200 × 100 pt document with no art, bleed `bleed` (pt).
+fn bleed_session(bleed: Value) -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("document.setup", &json!({ "bleed": bleed })).unwrap();
+    s
+}
+
+/// A rectangle from (x0, y0) to (x1, y1) without a stroke, on the current layer.
+fn plain_rect(s: &mut Session, [x0, y0, x1, y1]: [f64; 4]) -> Value {
+    let id = s.execute("shape.rectangle", &json!({"x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0})).unwrap()["id"].clone();
+    s.execute("paint.setStroke", &json!({"ids": [id], "none": true})).unwrap();
+    id
+}
+
+/// The warnings of a PDF that carries the document's bleed that say art stops short of it.
+fn short_of_bleed(s: &mut Session) -> Vec<String> {
+    let (_, warnings) = pdf(s, json!({"bleed": {"useDocument": true}}));
+    warnings.into_iter().filter(|w| super::pdf::is_short_of_bleed(w)).collect()
+}
+
+const MM: f64 = 72.0 / 25.4;
+
+/// A bleed raised from 2 mm to 5 mm leaves a background that filled the old bleed, and a band
+/// placed against the trim edge, short of the new one: the export warns once, counting both.
+#[test]
+fn art_that_reaches_the_trim_edge_but_stops_short_of_the_bleed_warns() {
+    let mut s = bleed_session(json!(2.0 * MM));
+    let (b, w, h) = (2.0 * MM, 200.0, 100.0);
+    plain_rect(&mut s, [-b, -b, w + b, h + b]);
+    plain_rect(&mut s, [0.0, 0.0, w, 20.0]);
+    // At 2 mm the background reaches the bleed; the band stops at the trim edge.
+    assert_eq!(short_of_bleed(&mut s), ["1 object reaches the trim edge but stops short of the bleed"]);
+    s.execute("document.setup", &json!({"bleed": 5.0 * MM})).unwrap();
+    assert_eq!(short_of_bleed(&mut s), ["2 objects reach the trim edge but stop short of the bleed"]);
+    // The PDF/X presets carry the document's bleed.
+    let (_, warnings) = pdf(&mut s, json!({"preset": "PDF/X-4:2010"}));
+    assert!(warnings.iter().any(|w| super::pdf::is_short_of_bleed(w)), "{warnings:?}");
+    // A PDF/X file with a bleed on the top alone leaves out the rest of the document's bleed, and
+    // the background and the band stop short at the top: the warning comes right after
+    // BLEED_LEFT_OUT.
+    let (_, warnings) = pdf(&mut s, json!({"standard": "pdfX4", "bleed": {"top": 9}}));
+    assert_eq!(warnings.first().map(String::as_str), Some(super::pdf::BLEED_LEFT_OUT), "{warnings:?}");
+    assert_eq!(warnings.get(1).map(String::as_str), Some("2 objects reach the trim edge but stop short of the bleed"), "{warnings:?}");
+    // The default export uses the document bleed, so art that stops short of it warns.
+    // A page of the art's bounds has no bleed to stop short of.
+    let (_, warnings) = pdf(&mut s, json!({}));
+    assert!(warnings.iter().any(|w| super::pdf::is_short_of_bleed(w)), "{warnings:?}");
+    let (_, warnings) = pdf(&mut s, json!({"bleed": {"useDocument": true}, "useArtboards": false}));
+    assert!(!warnings.iter().any(|w| super::pdf::is_short_of_bleed(w)), "{warnings:?}");
+    // An explicit bleed counts too, and the Summary lists the warning.
+    let (_, warnings) = pdf(&mut s, json!({"bleed": {"top": 9, "bottom": 9, "left": 9, "right": 9}}));
+    assert!(warnings.iter().any(|w| super::pdf::is_short_of_bleed(w)), "{warnings:?}");
+    let v = s.execute("document.pdfSettings", &json!({"bleed": {"useDocument": true}, "includeDocument": true})).unwrap();
+    assert!(v["warnings"].as_array().unwrap().iter().any(|w| super::pdf::is_short_of_bleed(w.as_str().unwrap())), "{v}");
+    // A group counts once, measured by its visible members: a hidden member that fills the bleed
+    // doesn't hide a visible one at the trim edge.
+    let mut s = bleed_session(json!(9));
+    let fill = plain_rect(&mut s, [-9.0, -9.0, 209.0, 109.0]);
+    let band = plain_rect(&mut s, [0.0, 0.0, 200.0, 20.0]);
+    let side = plain_rect(&mut s, [0.0, 40.0, 20.0, 60.0]);
+    s.execute("object.group", &json!({"ids": [fill, band, side]})).unwrap();
+    s.execute("object.hide", &json!({"ids": [fill]})).unwrap();
+    assert_eq!(short_of_bleed(&mut s), ["1 object reaches the trim edge but stops short of the bleed"]);
+    // A clip group is measured by the art inside its clipping path, not by a clipping path that
+    // reaches the bleed edge.
+    let mut s = bleed_session(json!(9));
+    let art = plain_rect(&mut s, [0.0, 0.0, 200.0, 20.0]);
+    let clip = plain_rect(&mut s, [-9.0, -9.0, 209.0, 109.0]);
+    s.execute("select.set", &json!({"ids": [art, clip]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    assert_eq!(short_of_bleed(&mut s).len(), 1);
+    // A clipping path that paints a fill reaching the trim edge counts, though the art it clips is
+    // inside: in a clip group, and as an object of its own in a clipping layer.
+    let mut s = bleed_session(json!(9));
+    let art = plain_rect(&mut s, [20.0, 30.0, 60.0, 60.0]);
+    let clip = plain_rect(&mut s, [0.0, 0.0, 200.0, 100.0]);
+    s.execute("select.set", &json!({"ids": [art, clip]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty());
+    s.execute("paint.setFill", &json!({"ids": [clip], "color": "#ff0000"})).unwrap();
+    assert_eq!(short_of_bleed(&mut s).len(), 1);
+    let mut s = bleed_session(json!(9));
+    let clipping = s.execute("layer.new", &json!({})).unwrap()["id"].clone();
+    plain_rect(&mut s, [20.0, 30.0, 60.0, 60.0]);
+    let clip = plain_rect(&mut s, [0.0, 0.0, 200.0, 100.0]);
+    s.execute("layer.clippingMask.toggle", &json!({"id": clipping})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty());
+    s.execute("paint.setFill", &json!({"ids": [clip], "color": "#ff0000"})).unwrap();
+    assert_eq!(short_of_bleed(&mut s).len(), 1);
+    // A hidden brushed member doesn't keep a group's visible art at the trim edge from counting.
+    let mut s = bleed_session(json!(9));
+    let brushed = plain_rect(&mut s, [-9.0, -9.0, 209.0, 109.0]);
+    s.execute("brush.apply", &json!({"ids": [brushed], "name": "Charcoal"})).unwrap();
+    let band = plain_rect(&mut s, [0.0, 0.0, 200.0, 20.0]);
+    s.execute("object.group", &json!({"ids": [brushed, band]})).unwrap();
+    s.execute("object.hide", &json!({"ids": [brushed]})).unwrap();
+    assert_eq!(short_of_bleed(&mut s).len(), 1);
+    // A clipping layer clips its art to the clipping path's geometry, not to the stroke around it:
+    // the stroke reaches the trim edge, but the art it clips stops 5 pt inside.
+    let mut s = bleed_session(json!(9));
+    let clipping = s.execute("layer.new", &json!({})).unwrap()["id"].clone();
+    plain_rect(&mut s, [-9.0, -9.0, 209.0, 109.0]);
+    let clip = plain_rect(&mut s, [5.0, 5.0, 195.0, 95.0]);
+    s.execute("layer.clippingMask.toggle", &json!({"id": clipping})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [clip], "color": "#ff0000"})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [clip], "weight": 10})).unwrap();
+    assert_eq!(short_of_bleed(&mut s), ["1 object reaches the trim edge but stops short of the bleed"]);
+}
+
+/// No warning for art that already fills the bleed, art inside the trim, a document without a
+/// bleed, art on hidden, non-printing or template layers, a side without a bleed, area type, a
+/// masked object, or a `.ai` save.
+#[test]
+fn art_that_fills_the_bleed_or_stays_inside_does_not_warn() {
+    let mut s = bleed_session(json!(9));
+    plain_rect(&mut s, [-9.0, -9.0, 209.0, 109.0]);
+    plain_rect(&mut s, [-20.0, 40.0, 50.0, 60.0]);
+    plain_rect(&mut s, [10.0, 10.0, 190.0, 90.0]);
+    assert!(short_of_bleed(&mut s).is_empty());
+    // A document without a bleed has nothing to fall short of.
+    let mut s = bleed_session(json!(0));
+    plain_rect(&mut s, [0.0, 0.0, 200.0, 20.0]);
+    assert!(short_of_bleed(&mut s).is_empty());
+    // Layers that don't print.
+    for props in [json!({"visible": false}), json!({"printable": false}), json!({"template": true})] {
+        let mut s = bleed_session(json!(9));
+        let layer = s.execute("layer.new", &json!({})).unwrap()["id"].clone();
+        plain_rect(&mut s, [0.0, 0.0, 200.0, 20.0]);
+        let mut p = props.clone();
+        p["id"] = layer;
+        s.execute("layer.setProps", &p).unwrap();
+        assert!(short_of_bleed(&mut s).is_empty(), "{props}");
+    }
+    // A hidden object, and a group whose hidden member is the one at the trim edge.
+    let mut s = bleed_session(json!(9));
+    let id = plain_rect(&mut s, [0.0, 0.0, 200.0, 20.0]);
+    s.execute("object.hide", &json!({"ids": [id]})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty());
+    let mut s = bleed_session(json!(9));
+    let edge = plain_rect(&mut s, [0.0, 0.0, 200.0, 20.0]);
+    let inside = plain_rect(&mut s, [10.0, 30.0, 50.0, 60.0]);
+    s.execute("object.group", &json!({"ids": [edge, inside]})).unwrap();
+    s.execute("object.hide", &json!({"ids": [edge]})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty());
+    // Art that lies in the bleed alone, away from the trim edge.
+    let mut s = bleed_session(json!(9));
+    plain_rect(&mut s, [20.0, -5.0, 60.0, -3.0]);
+    assert!(short_of_bleed(&mut s).is_empty());
+    // A guide in a group at the trim edge.
+    let mut s = bleed_session(json!(9));
+    let guide = plain_rect(&mut s, [0.0, 0.0, 200.0, 20.0]);
+    s.execute("view.guides.make", &json!({})).unwrap();
+    let inside = plain_rect(&mut s, [10.0, 30.0, 50.0, 60.0]);
+    s.execute("object.group", &json!({"ids": [guide, inside]})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty());
+    // A brushed stroke, whose brush art can paint past its visual bounds, is not measured.
+    let mut s = bleed_session(json!(9));
+    let id = plain_rect(&mut s, [0.0, 0.0, 200.0, 20.0]);
+    s.execute("brush.apply", &json!({"ids": [id], "name": "Charcoal"})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty());
+    // A path with no fill and no stroke paints nothing.
+    let mut s = bleed_session(json!(9));
+    let id = plain_rect(&mut s, [0.0, 0.0, 200.0, 20.0]);
+    s.execute("paint.setFill", &json!({"ids": [id], "none": true})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty());
+    // An object at 0% opacity draws nothing.
+    let mut s = bleed_session(json!(9));
+    let id = plain_rect(&mut s, [0.0, 0.0, 200.0, 20.0]);
+    s.execute("object.setProps", &json!({"ids": [id], "opacity": 0})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty());
+    // A clipping layer whose clipping path lies inside the trim draws none of its art at the edge.
+    let mut s = bleed_session(json!(9));
+    let clipping = s.execute("layer.new", &json!({})).unwrap()["id"].clone();
+    plain_rect(&mut s, [0.0, 0.0, 200.0, 20.0]);
+    plain_rect(&mut s, [10.0, 10.0, 60.0, 60.0]);
+    s.execute("layer.clippingMask.toggle", &json!({"id": clipping})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty());
+    // A bleed on the top alone: art short at the left doesn't count, art short at the top does.
+    let mut s = bleed_session(json!([9, 0, 0, 0]));
+    plain_rect(&mut s, [0.0, 30.0, 40.0, 60.0]);
+    assert!(short_of_bleed(&mut s).is_empty());
+    plain_rect(&mut s, [60.0, 0.0, 100.0, 40.0]);
+    assert_eq!(short_of_bleed(&mut s).len(), 1);
+    // Area type is bounded by its frame, not its glyphs: a frame at the trim edge is not measured.
+    let mut s = bleed_session(json!(9));
+    s.execute("text.create", &json!({"x": 0, "y": 0, "text": "Title", "size": 12, "area": {"width": 200, "height": 40}})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty());
+    // An opacity mask decides what shows of the object, so a masked object is not measured.
+    let mut s = bleed_session(json!(9));
+    let band = plain_rect(&mut s, [0.0, 0.0, 200.0, 20.0]);
+    let mask = plain_rect(&mut s, [20.0, 30.0, 60.0, 60.0]);
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [band, mask]})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty());
+    // A `.ai` save with a bleed doesn't warn: the check is PDF export's.
+    let mut s = bleed_session(json!(9));
+    plain_rect(&mut s, [0.0, 0.0, 200.0, 20.0]);
+    assert_eq!(short_of_bleed(&mut s).len(), 1);
+    let r = s.execute("document.export", &json!({"format": "ai", "bleed": {"useDocument": true}})).unwrap();
+    assert!(!r["warnings"].to_string().contains("short of the bleed"), "{}", r["warnings"]);
+}
+
+/// The warning changes neither the art nor the page boxes.
+#[test]
+fn the_bleed_warning_changes_no_geometry_and_no_page_box() {
+    let mut s = bleed_session(json!(9));
+    plain_rect(&mut s, [0.0, 0.0, 200.0, 20.0]);
+    let before = s.doc().unwrap().doc.clone();
+    let v = s.execute("document.exportPdf", &json!({"bleed": {"useDocument": true}})).unwrap();
+    assert!(v["warnings"].as_array().unwrap().iter().any(|w| super::pdf::is_short_of_bleed(w.as_str().unwrap())), "{v}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    let info = s.execute("document.pdfInfo", &json!({"name": "x.pdf", "dataBase64": v["dataBase64"]})).unwrap();
+    let boxes = &info["pageInfo"][0]["boxes"];
+    let side = |b: &Value| {
+        let n: Vec<f64> = b.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        (((n[2] - n[0]) * 100.0).round() / 100.0, ((n[3] - n[1]) * 100.0).round() / 100.0)
+    };
+    assert_eq!(side(&boxes["trim"]), (200.0, 100.0), "{info}");
+    assert_eq!(side(&boxes["bleed"]), (218.0, 118.0), "{info}");
+}
+
 /// The ink amounts (0..1) `doc` shows at `p` in its images (the topmost image there).
 fn image_inks_at(doc: &vectorcraft_doc::Document, p: vectorcraft_geom::Point) -> Option<[f32; 4]> {
     fn visit(n: &vectorcraft_doc::Node, out: &mut Vec<vectorcraft_doc::ImageObject>) {
@@ -842,40 +1063,47 @@ fn pdfx_1a_preserves_spot_colors_in_flattened_transparency_as_separation() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
-    
+
     // Add a spot swatch.
-    s.execute("swatch.new", &json!({
-        "name": "PantoneGold",
-        "spot": true,
-        "color": {"c": 0.0, "m": 0.2, "y": 0.8, "k": 0.1}
-    })).unwrap();
-    
+    s.execute(
+        "swatch.new",
+        &json!({
+            "name": "PantoneGold",
+            "spot": true,
+            "color": {"c": 0.0, "m": 0.2, "y": 0.8, "k": 0.1}
+        }),
+    )
+    .unwrap();
+
     // Create a spot-filled rectangle.
     let spot_id = run(&mut s, "shape.rectangle", json!({"x": 20.0, "y": 20.0, "width": 80.0, "height": 80.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [spot_id], "swatch": "PantoneGold"}));
     run(&mut s, "paint.setStroke", json!({"ids": [spot_id], "none": true}));
-    
+
     // Create a semi-transparent CMYK overlay above it.
     let overlay_id = run(&mut s, "shape.rectangle", json!({"x": 40.0, "y": 40.0, "width": 80.0, "height": 80.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [overlay_id], "color": {"c": 0.5, "m": 0.0, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [overlay_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [overlay_id], "opacity": 50}));
-    
+
     // Export as PDF/X-1a (which requires flattening).
     let p = json!({"standard": "pdfX1a", "compression": {"compressText": false}});
     let v = s.execute("document.exportPdf", &p).unwrap();
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    
+
     // The PDF must contain a Separation or DeviceN colorspace for the spot ink.
     // Look for /Separation or /DeviceN with the spot name.
     let has_separation = text.contains("/Separation") || text.contains("/DeviceN");
     let has_spot_name = text.contains("/PantoneGold") || text.contains("(PantoneGold)");
-    
-    assert!(has_separation && has_spot_name,
+
+    assert!(
+        has_separation && has_spot_name,
         "PDF/X-1a with spot under transparency must have Separation/DeviceN with spot name: has_separation={}, has_spot_name={}",
-        has_separation, has_spot_name);
-    
+        has_separation,
+        has_spot_name
+    );
+
     // Verify it was flattened (should have a warning).
     let warnings: Vec<String> = v["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
     assert!(warnings.iter().any(|w| w.contains("flattened")), "should have flattened: {warnings:?}");
@@ -888,26 +1116,30 @@ fn pdfx_1a_spot_under_transparency_over_cap_has_separation_image_within_page() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
-    
+
     // Add a spot swatch.
-    s.execute("swatch.new", &json!({
-        "name": "TestSpot",
-        "spot": true,
-        "color": {"c": 0.0, "m": 0.5, "y": 1.0, "k": 0.0}
-    })).unwrap();
-    
+    s.execute(
+        "swatch.new",
+        &json!({
+            "name": "TestSpot",
+            "spot": true,
+            "color": {"c": 0.0, "m": 0.5, "y": 1.0, "k": 0.0}
+        }),
+    )
+    .unwrap();
+
     // Create a spot-filled rectangle covering part of the page.
     let spot_id = run(&mut s, "shape.rectangle", json!({"x": 10.0, "y": 10.0, "width": 100.0, "height": 100.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [spot_id], "swatch": "TestSpot"}));
     run(&mut s, "paint.setStroke", json!({"ids": [spot_id], "none": true}));
-    
+
     // Create a semi-transparent overlay to trigger flattening.
     // Using balance=0 forces rasterization (over-cap scenario).
     let overlay_id = run(&mut s, "shape.rectangle", json!({"x": 30.0, "y": 30.0, "width": 60.0, "height": 60.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [overlay_id], "color": {"c": 0.2, "m": 0.0, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [overlay_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [overlay_id], "opacity": 50}));
-    
+
     // Export as PDF/X-1a with low balance to force rasterization (over-cap scenario).
     let p = json!({
         "standard": "pdfX1a",
@@ -917,15 +1149,18 @@ fn pdfx_1a_spot_under_transparency_over_cap_has_separation_image_within_page() {
     let v = s.execute("document.exportPdf", &p).unwrap();
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    
+
     // The PDF must contain a Separation or DeviceN colorspace for the spot ink.
     let has_separation = text.contains("/Separation") || text.contains("/DeviceN");
     let has_spot_name = text.contains("/TestSpot") || text.contains("(TestSpot)");
-    
-    assert!(has_separation && has_spot_name,
+
+    assert!(
+        has_separation && has_spot_name,
         "PDF/X-1a with spot over-cap must have Separation/DeviceN with spot name: has_separation={}, has_spot_name={}",
-        has_separation, has_spot_name);
-    
+        has_separation,
+        has_spot_name
+    );
+
     // Check that no image extends far outside the page bounds.
     // Page is 200x200. Look for image matrices that place images way outside.
     // This is a basic check - we look for cm operators with values >> 200.
@@ -935,13 +1170,12 @@ fn pdfx_1a_spot_under_transparency_over_cap_has_separation_image_within_page() {
             if parts.len() >= 6 {
                 // Matrix is [a b c d e f] where e and f are translation
                 if let (Ok(e), Ok(f)) = (parts[4].parse::<f64>(), parts[5].parse::<f64>()) {
-                    assert!(e.abs() < 10000.0 && f.abs() < 10000.0,
-                        "Image placed far outside page at ({}, {})", e, f);
+                    assert!(e.abs() < 10000.0 && f.abs() < 10000.0, "Image placed far outside page at ({}, {})", e, f);
                 }
             }
         }
     }
-    
+
     // Verify it was flattened.
     let warnings: Vec<String> = v["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
     assert!(warnings.iter().any(|w| w.contains("flattened")), "should have flattened: {warnings:?}");
@@ -953,23 +1187,23 @@ fn pdfx_1a_spot_under_transparency_over_cap_has_separation_image_within_page() {
 fn pdfx_1a_large_area_uses_tiling_in_export() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
-    
-    // Create a large document (2500x2500 pt). At 300 ppi (scale ~4.17), this is 
+
+    // Create a large document (2500x2500 pt). At 300 ppi (scale ~4.17), this is
     // about 10400x10400 pixels = 108 million pixels, well over the 64M limit.
     run(&mut s, "file.new", json!({"width": 2500, "height": 2500, "colorMode": "cmyk"}));
-    
+
     // Create overlapping shapes that force flattening.
     // A CMYK background.
     let bg_id = run(&mut s, "shape.rectangle", json!({"x": 0.0, "y": 0.0, "width": 2500.0, "height": 2500.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [bg_id], "color": {"c": 0.1, "m": 0.1, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [bg_id], "none": true}));
-    
+
     // A semi-transparent overlay to trigger flattening.
     let overlay_id = run(&mut s, "shape.rectangle", json!({"x": 100.0, "y": 100.0, "width": 2300.0, "height": 2300.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [overlay_id], "color": {"c": 0.0, "m": 0.5, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [overlay_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [overlay_id], "opacity": 50}));
-    
+
     // Export as PDF/X-1a with 300 ppi to trigger tiling.
     let p = json!({
         "standard": "pdfX1a",
@@ -979,19 +1213,22 @@ fn pdfx_1a_large_area_uses_tiling_in_export() {
     let v = s.execute("document.exportPdf", &p).unwrap();
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    
+
     // Count the number of image XObjects. With tiling, there should be multiple.
     // Each /Image XObject has a /Subtype/Image declaration (no space in compressed output).
     let image_count = text.matches("/Subtype/Image").count();
-    
+
     // With a 2500x2500 pt area at 300 ppi:
     // - Total: ~10400x10400 = 108M pixels (over 64M limit)
     // - Tile size: sqrt(64M) ≈ 8000 pixels per side
     // - Expected: at least 2x2 = 4 tiles (more likely with safety margins)
-    assert!(image_count >= 2,
+    assert!(
+        image_count >= 2,
         "Large area should produce multiple image tiles, got {} images. PDF prefix: {}...",
-        image_count, &text[..text.len().min(2000)]);
-    
+        image_count,
+        &text[..text.len().min(2000)]
+    );
+
     // Verify it was flattened.
     let warnings: Vec<String> = v["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
     assert!(warnings.iter().any(|w| w.contains("flattened")), "should have flattened: {warnings:?}");
@@ -1003,24 +1240,24 @@ fn pdfx_1a_large_area_uses_tiling_in_export() {
 fn pdfx_1a_raster_rect_clamped_to_page_bounds() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
-    
+
     // Create a small page with bleed.
     run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
     // Set bleed (12 pt = 1/6 inch on all sides).
     s.execute("document.setup", &json!({"bleed": [12.0, 12.0, 12.0, 12.0]})).unwrap();
-    
+
     // Create art that extends FAR off the page (e.g., at y = -5000).
     // This simulates the Vonco regression where art was placed at y=-5730.
     let far_id = run(&mut s, "shape.rectangle", json!({"x": 50.0, "y": -5000.0, "width": 100.0, "height": 200.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [far_id], "color": {"c": 0.5, "m": 0.0, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [far_id], "none": true}));
-    
+
     // Add overlapping art on the page with transparency to trigger flattening.
     let on_page_id = run(&mut s, "shape.rectangle", json!({"x": 50.0, "y": 50.0, "width": 100.0, "height": 100.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [on_page_id], "color": {"c": 0.0, "m": 0.5, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [on_page_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [on_page_id], "opacity": 50}));
-    
+
     // Export as PDF/X-1a.
     let p = json!({
         "standard": "pdfX1a",
@@ -1030,7 +1267,7 @@ fn pdfx_1a_raster_rect_clamped_to_page_bounds() {
     let v = s.execute("document.exportPdf", &p).unwrap();
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    
+
     // Check that no image placement matrix has translations far outside page bounds.
     // Page is 200x200 with 12pt bleed, so valid range is roughly -12 to 212.
     // We allow some slack for rounding but definitely not -5000.
@@ -1041,13 +1278,17 @@ fn pdfx_1a_raster_rect_clamped_to_page_bounds() {
             if parts.len() >= 6 {
                 // Matrix is [a b c d e f] where e and f are translation
                 if let (Ok(e), Ok(f)) = (parts[4].parse::<f64>(), parts[5].parse::<f64>()) {
-                    assert!(e.abs() < page_max && f.abs() < page_max,
-                        "Image placed far outside page at ({}, {}), should be clamped to page+bleed bounds", e, f);
+                    assert!(
+                        e.abs() < page_max && f.abs() < page_max,
+                        "Image placed far outside page at ({}, {}), should be clamped to page+bleed bounds",
+                        e,
+                        f
+                    );
                 }
             }
         }
     }
-    
+
     // Verify it was flattened.
     let warnings: Vec<String> = v["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
     assert!(warnings.iter().any(|w| w.contains("flattened")), "should have flattened: {warnings:?}");
@@ -1060,25 +1301,29 @@ fn pdfx_1a_spot_tint_images_have_overprint_extgstate() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
-    
+
     // Add a spot swatch.
-    s.execute("swatch.new", &json!({
-        "name": "TestSpot",
-        "spot": true,
-        "color": {"c": 0.0, "m": 0.5, "y": 1.0, "k": 0.0}
-    })).unwrap();
-    
+    s.execute(
+        "swatch.new",
+        &json!({
+            "name": "TestSpot",
+            "spot": true,
+            "color": {"c": 0.0, "m": 0.5, "y": 1.0, "k": 0.0}
+        }),
+    )
+    .unwrap();
+
     // Create a spot-filled rectangle.
     let spot_id = run(&mut s, "shape.rectangle", json!({"x": 10.0, "y": 10.0, "width": 100.0, "height": 100.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [spot_id], "swatch": "TestSpot"}));
     run(&mut s, "paint.setStroke", json!({"ids": [spot_id], "none": true}));
-    
+
     // Create a semi-transparent overlay to trigger flattening.
     let overlay_id = run(&mut s, "shape.rectangle", json!({"x": 30.0, "y": 30.0, "width": 60.0, "height": 60.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [overlay_id], "color": {"c": 0.2, "m": 0.0, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [overlay_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [overlay_id], "opacity": 50}));
-    
+
     // Export as PDF/X-1a.
     let p = json!({
         "standard": "pdfX1a",
@@ -1088,14 +1333,13 @@ fn pdfx_1a_spot_tint_images_have_overprint_extgstate() {
     let v = s.execute("document.exportPdf", &p).unwrap();
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    
+
     // The PDF must contain an ExtGState with OP and op for overprint.
     // Look for /OP true/op true or /OP true /op true.
     let has_overprint_gs = text.contains("/OP true") && text.contains("/op true");
-    
-    assert!(has_overprint_gs,
-        "PDF/X-1a with spot tint images must have overprint ExtGState (/OP true /op true)");
-    
+
+    assert!(has_overprint_gs, "PDF/X-1a with spot tint images must have overprint ExtGState (/OP true /op true)");
+
     // Verify it was flattened.
     let warnings: Vec<String> = v["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
     assert!(warnings.iter().any(|w| w.contains("flattened")), "should have flattened: {warnings:?}");
@@ -1109,30 +1353,34 @@ fn pdfx_1a_process_tile_excludes_spot_ink() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
-    
+
     // Add a spot swatch with a distinctive CMYK alternate (pure magenta).
-    s.execute("swatch.new", &json!({
-        "name": "PureMagenta",
-        "spot": true,
-        "color": {"c": 0.0, "m": 1.0, "y": 0.0, "k": 0.0}
-    })).unwrap();
-    
+    s.execute(
+        "swatch.new",
+        &json!({
+            "name": "PureMagenta",
+            "spot": true,
+            "color": {"c": 0.0, "m": 1.0, "y": 0.0, "k": 0.0}
+        }),
+    )
+    .unwrap();
+
     // Create a CMYK background (cyan).
     let bg_id = run(&mut s, "shape.rectangle", json!({"x": 0.0, "y": 0.0, "width": 200.0, "height": 200.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [bg_id], "color": {"c": 1.0, "m": 0.0, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [bg_id], "none": true}));
-    
+
     // Create a spot-filled rectangle on top.
     let spot_id = run(&mut s, "shape.rectangle", json!({"x": 50.0, "y": 50.0, "width": 100.0, "height": 100.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [spot_id], "swatch": "PureMagenta"}));
     run(&mut s, "paint.setStroke", json!({"ids": [spot_id], "none": true}));
-    
+
     // Add a third shape with transparency to trigger flattening.
     let trans_id = run(&mut s, "shape.rectangle", json!({"x": 75.0, "y": 75.0, "width": 50.0, "height": 50.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [trans_id], "color": {"c": 0.0, "m": 0.0, "y": 1.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [trans_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [trans_id], "opacity": 50}));
-    
+
     // Export as PDF/X-1a with balance=0 to force rasterization.
     let p = json!({
         "standard": "pdfX1a",
@@ -1142,16 +1390,16 @@ fn pdfx_1a_process_tile_excludes_spot_ink() {
     let v = s.execute("document.exportPdf", &p).unwrap();
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    
+
     // The PDF should have both:
     // 1. A CMYK image (the process tile) - /ColorSpace/DeviceCMYK
     // 2. A spot tint image - /ColorSpace with DeviceN containing PureMagenta
     let has_cmyk_image = text.contains("/DeviceCMYK");
     let has_spot_image = text.contains("/DeviceN") && text.contains("PureMagenta");
-    
+
     assert!(has_cmyk_image, "Should have CMYK process tile");
     assert!(has_spot_image, "Should have spot tint image for PureMagenta");
-    
+
     // Verify it was flattened.
     let warnings: Vec<String> = v["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
     assert!(warnings.iter().any(|w| w.contains("flattened")), "should have flattened: {warnings:?}");
@@ -1164,26 +1412,30 @@ fn pdfx_1a_registration_paints_every_plate() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
-    
+
     // Add a regular spot to verify [Registration] includes it in its DeviceN.
-    s.execute("swatch.new", &json!({
-        "name": "RegularSpot",
-        "spot": true,
-        "color": {"c": 0.0, "m": 1.0, "y": 0.0, "k": 0.0}
-    })).unwrap();
-    
+    s.execute(
+        "swatch.new",
+        &json!({
+            "name": "RegularSpot",
+            "spot": true,
+            "color": {"c": 0.0, "m": 1.0, "y": 0.0, "k": 0.0}
+        }),
+    )
+    .unwrap();
+
     // Create a shape with [Registration] fill (the built-in swatch that paints every plate).
     // [Registration] is not a spot swatch but is treated specially.
     let reg_id = run(&mut s, "shape.rectangle", json!({"x": 10.0, "y": 10.0, "width": 80.0, "height": 80.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [reg_id], "swatch": "[Registration]"}));
     run(&mut s, "paint.setStroke", json!({"ids": [reg_id], "none": true}));
-    
+
     // Create a semi-transparent overlay to trigger flattening.
     let overlay_id = run(&mut s, "shape.rectangle", json!({"x": 30.0, "y": 30.0, "width": 60.0, "height": 60.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [overlay_id], "color": {"c": 0.2, "m": 0.0, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [overlay_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [overlay_id], "opacity": 50}));
-    
+
     // Export as PDF/X-1a.
     let p = json!({
         "standard": "pdfX1a",
@@ -1193,15 +1445,13 @@ fn pdfx_1a_registration_paints_every_plate() {
     let v = s.execute("document.exportPdf", &p).unwrap();
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    
+
     // The PDF should have a DeviceN with process colorants for [Registration].
     // [Registration] paints every plate, so the DeviceN should contain Cyan, Magenta, Yellow, Black.
-    let has_process_colorants = text.contains("/Cyan") && text.contains("/Magenta") 
-        && text.contains("/Yellow") && text.contains("/Black");
-    
-    assert!(has_process_colorants,
-        "[Registration] should create DeviceN with process colorants (Cyan/Magenta/Yellow/Black)");
-    
+    let has_process_colorants = text.contains("/Cyan") && text.contains("/Magenta") && text.contains("/Yellow") && text.contains("/Black");
+
+    assert!(has_process_colorants, "[Registration] should create DeviceN with process colorants (Cyan/Magenta/Yellow/Black)");
+
     // Verify it was flattened.
     let warnings: Vec<String> = v["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
     assert!(warnings.iter().any(|w| w.contains("flattened")), "should have flattened: {warnings:?}");
@@ -1214,25 +1464,29 @@ fn pdfx_1a_spot_with_special_characters_in_name() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
-    
+
     // Add spots with special characters in names (like Check_Text).
-    s.execute("swatch.new", &json!({
-        "name": "Check_Text",
-        "spot": true,
-        "color": {"c": 0.0, "m": 0.0, "y": 0.0, "k": 1.0}
-    })).unwrap();
-    
+    s.execute(
+        "swatch.new",
+        &json!({
+            "name": "Check_Text",
+            "spot": true,
+            "color": {"c": 0.0, "m": 0.0, "y": 0.0, "k": 1.0}
+        }),
+    )
+    .unwrap();
+
     // Create a shape with the special-name spot.
     let spot_id = run(&mut s, "shape.rectangle", json!({"x": 10.0, "y": 10.0, "width": 80.0, "height": 80.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [spot_id], "swatch": "Check_Text"}));
     run(&mut s, "paint.setStroke", json!({"ids": [spot_id], "none": true}));
-    
+
     // Create a semi-transparent overlay to trigger flattening.
     let overlay_id = run(&mut s, "shape.rectangle", json!({"x": 30.0, "y": 30.0, "width": 60.0, "height": 60.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [overlay_id], "color": {"c": 0.2, "m": 0.0, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [overlay_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [overlay_id], "opacity": 50}));
-    
+
     // Export as PDF/X-1a.
     let p = json!({
         "standard": "pdfX1a",
@@ -1242,18 +1496,17 @@ fn pdfx_1a_spot_with_special_characters_in_name() {
     let v = s.execute("document.exportPdf", &p).unwrap();
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    
+
     // The PDF should contain the spot name (possibly with # encoding for special chars).
     // In PDF, underscore becomes #5F in names.
     let has_spot = text.contains("Check_Text") || text.contains("Check#5FText");
-    
-    assert!(has_spot,
-        "Spot with special characters 'Check_Text' should appear in PDF");
-    
+
+    assert!(has_spot, "Spot with special characters 'Check_Text' should appear in PDF");
+
     // Also verify there's a DeviceN colorspace for it.
     let has_device_n = text.contains("/DeviceN");
     assert!(has_device_n, "Should have DeviceN colorspace for spot");
-    
+
     // Verify it was flattened.
     let warnings: Vec<String> = v["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
     assert!(warnings.iter().any(|w| w.contains("flattened")), "should have flattened: {warnings:?}");
@@ -1267,14 +1520,18 @@ fn pdfx_1a_many_consecutive_overprint_spot_paths_preserved() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 400, "height": 400, "colorMode": "cmyk"}));
-    
+
     // Add a spot swatch like Check_Text (K=1 alternate)
-    s.execute("swatch.new", &json!({
-        "name": "Check_Text",
-        "spot": true,
-        "color": {"c": 0.0, "m": 0.0, "y": 0.0, "k": 1.0}
-    })).unwrap();
-    
+    s.execute(
+        "swatch.new",
+        &json!({
+            "name": "Check_Text",
+            "spot": true,
+            "color": {"c": 0.0, "m": 0.0, "y": 0.0, "k": 1.0}
+        }),
+    )
+    .unwrap();
+
     // Create many consecutive spot paths with overprint (like glyph shapes)
     for i in 0..20 {
         let x = 10.0 + (i as f64) * 15.0;
@@ -1284,7 +1541,7 @@ fn pdfx_1a_many_consecutive_overprint_spot_paths_preserved() {
         // Set overprint
         s.execute("attributes.set", &json!({"ids": [id], "overprintFill": true})).unwrap();
     }
-    
+
     // Create transparent groups nearby (not overlapping the spot paths)
     for i in 0..5 {
         let x = 10.0 + (i as f64) * 60.0;
@@ -1293,7 +1550,7 @@ fn pdfx_1a_many_consecutive_overprint_spot_paths_preserved() {
         run(&mut s, "paint.setStroke", json!({"ids": [id], "none": true}));
         run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
     }
-    
+
     // Create Multiply blending groups
     for i in 0..3 {
         let x = 10.0 + (i as f64) * 100.0;
@@ -1302,7 +1559,7 @@ fn pdfx_1a_many_consecutive_overprint_spot_paths_preserved() {
         run(&mut s, "paint.setStroke", json!({"ids": [id], "none": true}));
         run(&mut s, "transparency.set", json!({"ids": [id], "blend": "multiply"}));
     }
-    
+
     // Export as PDF/X-1a
     let p = json!({
         "standard": "pdfX1a",
@@ -1311,13 +1568,15 @@ fn pdfx_1a_many_consecutive_overprint_spot_paths_preserved() {
     let v = s.execute("document.exportPdf", &p).unwrap();
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    
+
     // The spot paths should be preserved as vector spot, not rasterized to DeviceCMYK.
     // Check for the Check_Text colorant in the PDF.
     let has_spot = text.contains("Check_Text") || text.contains("Check#5FText");
-    
-    assert!(has_spot, 
-        "Consecutive overprint spot paths should be preserved as vector spots, not rasterized to DeviceCMYK. PDF should contain Check_Text colorant.");
+
+    assert!(
+        has_spot,
+        "Consecutive overprint spot paths should be preserved as vector spots, not rasterized to DeviceCMYK. PDF should contain Check_Text colorant."
+    );
 }
 
 /// Test: PDF/X-1a export is deterministic (byte-identical on double export, ignoring ModDate).
@@ -1327,16 +1586,20 @@ fn pdfx_1a_export_is_deterministic() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
-    
+
     // Add multiple spots to test ordering
     for name in ["SpotA", "SpotB", "SpotC", "SpotD"] {
-        s.execute("swatch.new", &json!({
-            "name": name,
-            "spot": true,
-            "color": {"c": 0.5, "m": 0.5, "y": 0.0, "k": 0.0}
-        })).unwrap();
+        s.execute(
+            "swatch.new",
+            &json!({
+                "name": name,
+                "spot": true,
+                "color": {"c": 0.5, "m": 0.5, "y": 0.0, "k": 0.0}
+            }),
+        )
+        .unwrap();
     }
-    
+
     // Create shapes with different spots
     for (i, name) in ["SpotA", "SpotB", "SpotC", "SpotD"].iter().enumerate() {
         let x = 10.0 + (i as f64) * 20.0;
@@ -1344,13 +1607,13 @@ fn pdfx_1a_export_is_deterministic() {
         run(&mut s, "paint.setFill", json!({"ids": [id], "swatch": name}));
         run(&mut s, "paint.setStroke", json!({"ids": [id], "none": true}));
     }
-    
+
     // Create a semi-transparent overlay to trigger flattening
     let overlay_id = run(&mut s, "shape.rectangle", json!({"x": 20.0, "y": 30.0, "width": 60.0, "height": 40.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [overlay_id], "color": {"c": 0.2, "m": 0.0, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [overlay_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [overlay_id], "opacity": 50}));
-    
+
     // Export twice with balance 0 to force rasterization
     let p = json!({
         "standard": "pdfX1a",
@@ -1359,21 +1622,21 @@ fn pdfx_1a_export_is_deterministic() {
     });
     let v1 = s.execute("document.exportPdf", &p).unwrap();
     let bytes1 = vectorcraft_format::base64_decode(v1["dataBase64"].as_str().unwrap()).unwrap();
-    
+
     let v2 = s.execute("document.exportPdf", &p).unwrap();
     let bytes2 = vectorcraft_format::base64_decode(v2["dataBase64"].as_str().unwrap()).unwrap();
-    
+
     // Strip all timestamps from PDFs before comparing (ModDate, ModifyDate, CreateDate, etc.)
     let strip_timestamps = |bytes: &[u8]| -> Vec<u8> {
         let text = String::from_utf8_lossy(bytes);
         let mut result = String::new();
         let mut i = 0;
         let chars: Vec<char> = text.chars().collect();
-        
+
         // Patterns to strip: /ModDate(...), <xmp:ModifyDate>...</xmp:ModifyDate>, <xmp:CreateDate>...</xmp:CreateDate>
         while i < chars.len() {
             // Check /ModDate(...)
-            if i + 8 <= chars.len() && chars[i..i+8].iter().collect::<String>() == "/ModDate" {
+            if i + 8 <= chars.len() && chars[i..i + 8].iter().collect::<String>() == "/ModDate" {
                 result.push_str("/ModDate(STRIPPED)");
                 while i < chars.len() && chars[i] != '(' {
                     i += 1;
@@ -1389,9 +1652,9 @@ fn pdfx_1a_export_is_deterministic() {
                 }
             }
             // Check <xmp:ModifyDate>...</xmp:ModifyDate>
-            else if i + 16 <= chars.len() && chars[i..i+16].iter().collect::<String>() == "<xmp:ModifyDate>" {
+            else if i + 16 <= chars.len() && chars[i..i + 16].iter().collect::<String>() == "<xmp:ModifyDate>" {
                 result.push_str("<xmp:ModifyDate>STRIPPED</xmp:ModifyDate>");
-                while i < chars.len() && !(i + 17 <= chars.len() && chars[i..i+17].iter().collect::<String>() == "</xmp:ModifyDate>") {
+                while i < chars.len() && !(i + 17 <= chars.len() && chars[i..i + 17].iter().collect::<String>() == "</xmp:ModifyDate>") {
                     i += 1;
                 }
                 if i + 17 <= chars.len() {
@@ -1399,28 +1662,26 @@ fn pdfx_1a_export_is_deterministic() {
                 }
             }
             // Check <xmp:CreateDate>...</xmp:CreateDate>
-            else if i + 16 <= chars.len() && chars[i..i+16].iter().collect::<String>() == "<xmp:CreateDate>" {
+            else if i + 16 <= chars.len() && chars[i..i + 16].iter().collect::<String>() == "<xmp:CreateDate>" {
                 result.push_str("<xmp:CreateDate>STRIPPED</xmp:CreateDate>");
-                while i < chars.len() && !(i + 17 <= chars.len() && chars[i..i+17].iter().collect::<String>() == "</xmp:CreateDate>") {
+                while i < chars.len() && !(i + 17 <= chars.len() && chars[i..i + 17].iter().collect::<String>() == "</xmp:CreateDate>") {
                     i += 1;
                 }
                 if i + 17 <= chars.len() {
                     i += 17;
                 }
-            }
-            else {
+            } else {
                 result.push(chars[i]);
                 i += 1;
             }
         }
         result.into_bytes()
     };
-    
+
     let bytes1_stripped = strip_timestamps(&bytes1);
     let bytes2_stripped = strip_timestamps(&bytes2);
-    
-    assert_eq!(bytes1_stripped, bytes2_stripped, 
-        "PDF/X-1a export should be byte-identical across runs (deterministic spot ordering)");
+
+    assert_eq!(bytes1_stripped, bytes2_stripped, "PDF/X-1a export should be byte-identical across runs (deterministic spot ordering)");
 }
 
 /// Test: Overlapping opaque spot paths with overprint preserve all spots in the overlap.
@@ -1431,43 +1692,43 @@ fn pdfx_1a_overprint_stack_preserves_all_spots() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
-    
+
     // Add three spot swatches
-    for (name, c, m, y, k) in [
-        ("SpotA", 1.0, 0.0, 0.0, 0.0),
-        ("SpotB", 0.0, 1.0, 0.0, 0.0),
-        ("SpotC", 0.0, 0.0, 1.0, 0.0),
-    ] {
-        s.execute("swatch.new", &json!({
-            "name": name,
-            "spot": true,
-            "color": {"c": c, "m": m, "y": y, "k": k}
-        })).unwrap();
+    for (name, c, m, y, k) in [("SpotA", 1.0, 0.0, 0.0, 0.0), ("SpotB", 0.0, 1.0, 0.0, 0.0), ("SpotC", 0.0, 0.0, 1.0, 0.0)] {
+        s.execute(
+            "swatch.new",
+            &json!({
+                "name": name,
+                "spot": true,
+                "color": {"c": c, "m": m, "y": y, "k": k}
+            }),
+        )
+        .unwrap();
     }
-    
+
     // Create three overlapping rectangles at the same position
     // A at bottom (no overprint), B in middle (overprint), C on top (overprint)
     let a_id = run(&mut s, "shape.rectangle", json!({"x": 50.0, "y": 50.0, "width": 100.0, "height": 100.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [a_id], "swatch": "SpotA"}));
     run(&mut s, "paint.setStroke", json!({"ids": [a_id], "none": true}));
     // A does NOT overprint
-    
+
     let b_id = run(&mut s, "shape.rectangle", json!({"x": 50.0, "y": 50.0, "width": 100.0, "height": 100.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [b_id], "swatch": "SpotB"}));
     run(&mut s, "paint.setStroke", json!({"ids": [b_id], "none": true}));
     s.execute("attributes.set", &json!({"ids": [b_id], "overprintFill": true})).unwrap();
-    
+
     let c_id = run(&mut s, "shape.rectangle", json!({"x": 50.0, "y": 50.0, "width": 100.0, "height": 100.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [c_id], "swatch": "SpotC"}));
     run(&mut s, "paint.setStroke", json!({"ids": [c_id], "none": true}));
     s.execute("attributes.set", &json!({"ids": [c_id], "overprintFill": true})).unwrap();
-    
+
     // Add a 50% opacity group elsewhere to trigger flattening
     let trans_id = run(&mut s, "shape.rectangle", json!({"x": 10.0, "y": 10.0, "width": 30.0, "height": 30.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [trans_id], "color": {"c": 0.2, "m": 0.0, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [trans_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [trans_id], "opacity": 50}));
-    
+
     // Export as PDF/X-1a (no rasterization - balance 100)
     let p = json!({
         "standard": "pdfX1a",
@@ -1476,12 +1737,12 @@ fn pdfx_1a_overprint_stack_preserves_all_spots() {
     let v = s.execute("document.exportPdf", &p).unwrap();
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    
+
     // All three spots should appear in the PDF
     let has_spot_a = text.contains("SpotA");
     let has_spot_b = text.contains("SpotB");
     let has_spot_c = text.contains("SpotC");
-    
+
     assert!(has_spot_a, "SpotA (base, no overprint) should appear in PDF");
     assert!(has_spot_b, "SpotB (overprint) should appear in PDF");
     assert!(has_spot_c, "SpotC (overprint) should appear in PDF");
@@ -1495,32 +1756,40 @@ fn pdfx_1a_zero_tint_tile_skips_spot_image() {
     let mut s = Session::new();
     // Create a large document that will tile (500x500 at 300ppi = many tiles)
     run(&mut s, "file.new", json!({"width": 500, "height": 500, "colorMode": "cmyk"}));
-    
+
     // Add a Registration swatch
-    s.execute("swatch.new", &json!({
-        "name": "[Registration]",
-        "spot": true,
-        "color": {"c": 1.0, "m": 1.0, "y": 1.0, "k": 1.0}
-    })).unwrap();
-    
+    s.execute(
+        "swatch.new",
+        &json!({
+            "name": "[Registration]",
+            "spot": true,
+            "color": {"c": 1.0, "m": 1.0, "y": 1.0, "k": 1.0}
+        }),
+    )
+    .unwrap();
+
     // Add a spot swatch
-    s.execute("swatch.new", &json!({
-        "name": "TestSpot",
-        "spot": true,
-        "color": {"c": 0.5, "m": 0.0, "y": 0.0, "k": 0.0}
-    })).unwrap();
-    
+    s.execute(
+        "swatch.new",
+        &json!({
+            "name": "TestSpot",
+            "spot": true,
+            "color": {"c": 0.5, "m": 0.0, "y": 0.0, "k": 0.0}
+        }),
+    )
+    .unwrap();
+
     // Create a small spot rectangle in one corner only (not covering most tiles)
     let spot_id = run(&mut s, "shape.rectangle", json!({"x": 10.0, "y": 10.0, "width": 50.0, "height": 50.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [spot_id], "swatch": "TestSpot"}));
     run(&mut s, "paint.setStroke", json!({"ids": [spot_id], "none": true}));
-    
+
     // Create a semi-transparent overlay to trigger flattening with rasterization
     let trans_id = run(&mut s, "shape.rectangle", json!({"x": 0.0, "y": 0.0, "width": 500.0, "height": 500.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [trans_id], "color": {"c": 0.1, "m": 0.1, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [trans_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [trans_id], "opacity": 50}));
-    
+
     // Export with low balance to force rasterization
     let p = json!({
         "standard": "pdfX1a",
@@ -1530,11 +1799,11 @@ fn pdfx_1a_zero_tint_tile_skips_spot_image() {
     let v = s.execute("document.exportPdf", &p).unwrap();
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    
+
     // Count spot image references - should be limited (not in every tile)
     // The spot is only in one corner, so most tiles should NOT have spot images
     let spot_refs = text.matches("TestSpot").count();
-    
+
     // With a 500x500 document at 150ppi, we'd have multiple tiles.
     // The spot should only appear in tiles that actually have spot content.
     // If spot_refs is > 10, the zero-tint skip isn't working (would be many more with every tile).
@@ -1547,48 +1816,52 @@ fn pdfx_1a_zero_tint_tile_skips_spot_image() {
 #[test]
 fn pdfx_1a_white_knockout_removes_spot_ink() {
     use crate::cmd::flatten::render_spot_tint_test;
-    
+
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
-    
+
     // Add a spot swatch
-    s.execute("swatch.new", &json!({
-        "name": "TestSpot",
-        "spot": true,
-        "color": {"c": 1.0, "m": 0.0, "y": 0.0, "k": 0.0}
-    })).unwrap();
-    
+    s.execute(
+        "swatch.new",
+        &json!({
+            "name": "TestSpot",
+            "spot": true,
+            "color": {"c": 1.0, "m": 0.0, "y": 0.0, "k": 0.0}
+        }),
+    )
+    .unwrap();
+
     // Create a spot rectangle covering the whole page
     let spot_id = run(&mut s, "shape.rectangle", json!({"x": 0.0, "y": 0.0, "width": 100.0, "height": 100.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [spot_id], "swatch": "TestSpot"}));
     run(&mut s, "paint.setStroke", json!({"ids": [spot_id], "none": true}));
-    
+
     // Create an opaque white Normal non-overprint rectangle on top (should knock out)
     let white_id = run(&mut s, "shape.rectangle", json!({"x": 10.0, "y": 10.0, "width": 30.0, "height": 30.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [white_id], "color": {"c": 0.0, "m": 0.0, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [white_id], "none": true}));
     // Ensure not overprinting (default should be false, but be explicit)
     s.execute("attributes.set", &json!({"ids": [white_id], "overprintFill": false})).unwrap();
-    
+
     // Create a Multiply-blend white rectangle (should NOT knock out)
     let multiply_id = run(&mut s, "shape.rectangle", json!({"x": 50.0, "y": 10.0, "width": 30.0, "height": 30.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [multiply_id], "color": {"c": 0.0, "m": 0.0, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [multiply_id], "none": true}));
     s.execute("transparency.set", &json!({"ids": [multiply_id], "blend": "multiply"})).unwrap();
-    
+
     // Create a 50% opacity white rectangle (should NOT knock out)
     let trans_id = run(&mut s, "shape.rectangle", json!({"x": 10.0, "y": 50.0, "width": 30.0, "height": 30.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [trans_id], "color": {"c": 0.0, "m": 0.0, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [trans_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [trans_id], "opacity": 50}));
-    
+
     // Create an overprinting white rectangle (should NOT knock out)
     let overprint_id = run(&mut s, "shape.rectangle", json!({"x": 50.0, "y": 50.0, "width": 30.0, "height": 30.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [overprint_id], "color": {"c": 0.0, "m": 0.0, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [overprint_id], "none": true}));
     s.execute("attributes.set", &json!({"ids": [overprint_id], "overprintFill": true})).unwrap();
-    
+
     // Render the spot tint for the whole document
     let doc_state = s.doc().unwrap();
     let doc = &doc_state.doc;
@@ -1596,35 +1869,35 @@ fn pdfx_1a_white_knockout_removes_spot_ink() {
     let art: Vec<_> = doc.layers.iter().flat_map(|l| l.children().into_iter().flatten()).map(|n| (**n).clone()).collect();
     let region = vectorcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
     let scale = 1.0; // 72 ppi for simplicity
-    
+
     let tint = render_spot_tint_test(doc, &art, "TestSpot", region, scale);
-    
+
     // Check pixel values in different regions:
     // - Under opaque white Normal non-overprint: should be 255 (no ink / knocked out)
     // - Under Multiply-blend white: should be < 255 (spot ink shows)
     // - Under 50% opacity white: should be < 255 (spot ink shows)
     // - Under overprinting white: should be < 255 (spot ink shows)
     // - Elsewhere: should be < 255 (spot ink)
-    
+
     // Sample pixels (at scale 1.0, pixel coords = point coords)
     let px = |x: usize, y: usize| tint[y * 100 + x];
-    
+
     // Center of opaque white knockout area (25, 25)
     let knockout_px = px(25, 25);
     assert_eq!(knockout_px, 255, "Opaque white Normal non-overprint should knock out spot (expected 255/no ink, got {})", knockout_px);
-    
+
     // Center of Multiply-blend area (65, 25)
     let multiply_px = px(65, 25);
     assert!(multiply_px < 255, "Multiply-blend white should NOT knock out spot (expected <255, got {})", multiply_px);
-    
+
     // Center of 50% opacity area (25, 65)
     let trans_px = px(25, 65);
     assert!(trans_px < 255, "50% opacity white should NOT knock out spot (expected <255, got {})", trans_px);
-    
+
     // Center of overprinting area (65, 65)
     let overprint_px = px(65, 65);
     assert!(overprint_px < 255, "Overprinting white should NOT knock out spot (expected <255, got {})", overprint_px);
-    
+
     // Uncovered spot area (5, 5)
     let spot_px = px(5, 5);
     assert!(spot_px < 255, "Uncovered spot should have ink (expected <255, got {})", spot_px);
@@ -1637,28 +1910,32 @@ fn pdfx_1a_white_knockout_removes_spot_ink() {
 fn pdfx_1a_clip_shared_per_tile_not_per_image() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
-    
+
     // Create a document with a clip group.
     run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
-    
+
     // Create a spot color swatch.
-    s.execute("swatch.new", &json!({
-        "name": "PantoneBlue",
-        "spot": true,
-        "color": {"c": 1.0, "m": 0.0, "y": 0.0, "k": 0.0}
-    })).unwrap();
-    
+    s.execute(
+        "swatch.new",
+        &json!({
+            "name": "PantoneBlue",
+            "spot": true,
+            "color": {"c": 1.0, "m": 0.0, "y": 0.0, "k": 0.0}
+        }),
+    )
+    .unwrap();
+
     // Create a background rect with the spot color.
     let spot_id = run(&mut s, "shape.rectangle", json!({"x": 0.0, "y": 0.0, "width": 200.0, "height": 200.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [spot_id], "swatch": "PantoneBlue"}));
     run(&mut s, "paint.setStroke", json!({"ids": [spot_id], "none": true}));
-    
+
     // Create a semi-transparent overlay to trigger flattening.
     let overlay_id = run(&mut s, "shape.rectangle", json!({"x": 50.0, "y": 50.0, "width": 100.0, "height": 100.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [overlay_id], "color": {"c": 0.0, "m": 0.5, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [overlay_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [overlay_id], "opacity": 50}));
-    
+
     // Export as PDF/X-1a - this triggers flattening with both CMYK and spot images.
     let p = json!({
         "standard": "pdfX1a",
@@ -1668,18 +1945,18 @@ fn pdfx_1a_clip_shared_per_tile_not_per_image() {
     let v = s.execute("document.exportPdf", &p).unwrap();
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    
+
     // Count image XObjects.
     let image_count = text.matches("/Subtype/Image").count();
-    
+
     // Count /Separation colorspaces (indicates spot images).
     let spot_image_count = text.matches("/Separation").count();
-    
+
     // With clip deduplication, when we have both CMYK and spot images in a tile,
     // they share a single clip group instead of each having its own.
     // The test verifies the structure is correct by checking we have both image types.
     assert!(image_count >= 1, "Should have at least one image");
-    
+
     // Verify flattening happened and we have spot images.
     let warnings: Vec<String> = v["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
     assert!(warnings.iter().any(|w| w.contains("flattened")), "should have flattened: {warnings:?}");
@@ -1693,29 +1970,33 @@ fn pdfx_1a_clip_shared_per_tile_not_per_image() {
 fn pdfx_1a_multi_tile_fully_inside_clip_no_smask() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
-    
+
     // Create a large document that will be tiled (2500x2500 at 300 ppi = ~100M pixels, over 64M limit)
     run(&mut s, "file.new", json!({"width": 2500, "height": 2500, "colorMode": "cmyk"}));
-    
+
     // Add a spot swatch
-    s.execute("swatch.new", &json!({
-        "name": "TestSpot",
-        "spot": true,
-        "color": {"c": 0.5, "m": 0.0, "y": 0.0, "k": 0.0}
-    })).unwrap();
-    
+    s.execute(
+        "swatch.new",
+        &json!({
+            "name": "TestSpot",
+            "spot": true,
+            "color": {"c": 0.5, "m": 0.0, "y": 0.0, "k": 0.0}
+        }),
+    )
+    .unwrap();
+
     // Create a spot-filled background covering the whole page (this creates the clip)
     let spot_id = run(&mut s, "shape.rectangle", json!({"x": 0.0, "y": 0.0, "width": 2500.0, "height": 2500.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [spot_id], "swatch": "TestSpot"}));
     run(&mut s, "paint.setStroke", json!({"ids": [spot_id], "none": true}));
-    
+
     // Create a semi-transparent overlay to trigger flattening - smaller than the page
     // so some tiles will be fully inside the clip
     let overlay_id = run(&mut s, "shape.rectangle", json!({"x": 500.0, "y": 500.0, "width": 1500.0, "height": 1500.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [overlay_id], "color": {"c": 0.0, "m": 0.5, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [overlay_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [overlay_id], "opacity": 50}));
-    
+
     // Export as PDF/X-1a - this MUST succeed (no soft masks allowed)
     let p = json!({
         "standard": "pdfX1a",
@@ -1725,17 +2006,17 @@ fn pdfx_1a_multi_tile_fully_inside_clip_no_smask() {
     let v = s.execute("document.exportPdf", &p).unwrap();
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    
+
     // PDF/X-1a MUST NOT have soft masks
     assert!(!text.contains("/SMask"), "PDF/X-1a must not contain /SMask (soft masks)");
-    
+
     // Should have multiple tiles
     let image_count = text.matches("/Subtype/Image").count();
     assert!(image_count >= 2, "Large area should produce multiple tiles, got {} images", image_count);
-    
+
     // Should have spot separations
     assert!(text.contains("/Separation"), "Should have spot /Separation colorspaces");
-    
+
     // Verify flattening happened
     let warnings: Vec<String> = v["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
     assert!(warnings.iter().any(|w| w.contains("flattened")), "should have flattened: {warnings:?}");
@@ -1747,33 +2028,37 @@ fn pdfx_1a_multi_tile_fully_inside_clip_no_smask() {
 fn pdfx_1a_clip_with_concavity_not_dropped() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
-    
+
     // Create a medium document
     run(&mut s, "file.new", json!({"width": 400, "height": 400, "colorMode": "cmyk"}));
-    
+
     // Add a spot swatch
-    s.execute("swatch.new", &json!({
-        "name": "ConcaveSpot",
-        "spot": true,
-        "color": {"c": 0.0, "m": 1.0, "y": 0.0, "k": 0.0}
-    })).unwrap();
-    
+    s.execute(
+        "swatch.new",
+        &json!({
+            "name": "ConcaveSpot",
+            "spot": true,
+            "color": {"c": 0.0, "m": 1.0, "y": 0.0, "k": 0.0}
+        }),
+    )
+    .unwrap();
+
     // Create spot shapes that form a concave region (L-shape)
     // This tests that clips with concavities aren't incorrectly dropped
     let left_id = run(&mut s, "shape.rectangle", json!({"x": 0.0, "y": 0.0, "width": 200.0, "height": 400.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [left_id], "swatch": "ConcaveSpot"}));
     run(&mut s, "paint.setStroke", json!({"ids": [left_id], "none": true}));
-    
+
     let bottom_id = run(&mut s, "shape.rectangle", json!({"x": 200.0, "y": 0.0, "width": 200.0, "height": 200.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [bottom_id], "swatch": "ConcaveSpot"}));
     run(&mut s, "paint.setStroke", json!({"ids": [bottom_id], "none": true}));
-    
+
     // Create a semi-transparent overlay that spans into the "empty" corner (top-right)
     let overlay_id = run(&mut s, "shape.rectangle", json!({"x": 250.0, "y": 250.0, "width": 100.0, "height": 100.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [overlay_id], "color": {"c": 0.0, "m": 0.0, "y": 1.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [overlay_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [overlay_id], "opacity": 50}));
-    
+
     // Export as PDF/X-1a
     let p = json!({
         "standard": "pdfX1a",
@@ -1783,10 +2068,10 @@ fn pdfx_1a_clip_with_concavity_not_dropped() {
     let v = s.execute("document.exportPdf", &p).unwrap();
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    
+
     // PDF/X-1a MUST NOT have soft masks
     assert!(!text.contains("/SMask"), "PDF/X-1a must not contain /SMask (soft masks)");
-    
+
     // Verify flattening happened
     let warnings: Vec<String> = v["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
     assert!(warnings.iter().any(|w| w.contains("flattened")), "should have flattened: {warnings:?}");
@@ -1798,37 +2083,37 @@ fn pdfx_1a_clip_with_concavity_not_dropped() {
 fn pdfx_1a_large_clip_bounded_per_tile() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
-    
+
     // Create a large document that will produce many tiles
     run(&mut s, "file.new", json!({"width": 3000, "height": 3000, "colorMode": "cmyk"}));
-    
+
     // Add multiple spot swatches
-    for (name, c, m, y, k) in [
-        ("SpotRed", 0.0, 1.0, 1.0, 0.0),
-        ("SpotBlue", 1.0, 1.0, 0.0, 0.0),
-        ("SpotGreen", 1.0, 0.0, 1.0, 0.0),
-    ] {
-        s.execute("swatch.new", &json!({
-            "name": name,
-            "spot": true,
-            "color": {"c": c, "m": m, "y": y, "k": k}
-        })).unwrap();
+    for (name, c, m, y, k) in [("SpotRed", 0.0, 1.0, 1.0, 0.0), ("SpotBlue", 1.0, 1.0, 0.0, 0.0), ("SpotGreen", 1.0, 0.0, 1.0, 0.0)] {
+        s.execute(
+            "swatch.new",
+            &json!({
+                "name": name,
+                "spot": true,
+                "color": {"c": c, "m": m, "y": y, "k": k}
+            }),
+        )
+        .unwrap();
     }
-    
+
     // Create a complex clip by making multiple overlapping spot shapes
     // This simulates a complex clipping path like in customer masters
     let spot1_id = run(&mut s, "shape.rectangle", json!({"x": 0.0, "y": 0.0, "width": 3000.0, "height": 3000.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [spot1_id], "swatch": "SpotRed"}));
     run(&mut s, "paint.setStroke", json!({"ids": [spot1_id], "none": true}));
-    
+
     let spot2_id = run(&mut s, "shape.rectangle", json!({"x": 100.0, "y": 100.0, "width": 2800.0, "height": 2800.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [spot2_id], "swatch": "SpotBlue"}));
     run(&mut s, "paint.setStroke", json!({"ids": [spot2_id], "none": true}));
-    
+
     let spot3_id = run(&mut s, "shape.rectangle", json!({"x": 200.0, "y": 200.0, "width": 2600.0, "height": 2600.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [spot3_id], "swatch": "SpotGreen"}));
     run(&mut s, "paint.setStroke", json!({"ids": [spot3_id], "none": true}));
-    
+
     // Create semi-transparent overlays to trigger flattening with multiple raster regions
     for (x, y) in [(500.0, 500.0), (1500.0, 500.0), (500.0, 1500.0), (1500.0, 1500.0)] {
         let overlay_id = run(&mut s, "shape.rectangle", json!({"x": x, "y": y, "width": 800.0, "height": 800.0}))["id"].as_u64().unwrap();
@@ -1836,7 +2121,7 @@ fn pdfx_1a_large_clip_bounded_per_tile() {
         run(&mut s, "paint.setStroke", json!({"ids": [overlay_id], "none": true}));
         run(&mut s, "transparency.set", json!({"ids": [overlay_id], "opacity": 50}));
     }
-    
+
     // Export as PDF/X-1a with 300 ppi
     let p = json!({
         "standard": "pdfX1a",
@@ -1846,25 +2131,100 @@ fn pdfx_1a_large_clip_bounded_per_tile() {
     let v = s.execute("document.exportPdf", &p).unwrap();
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    
+
     // PDF/X-1a MUST NOT have soft masks
     assert!(!text.contains("/SMask"), "PDF/X-1a must not contain /SMask");
-    
+
     // Should have multiple images (tiled)
     let image_count = text.matches("/Subtype/Image").count();
     assert!(image_count >= 4, "Should have multiple tile images, got {}", image_count);
-    
+
     // Should have spot separations for all three spots
     let sep_count = text.matches("/Separation").count();
     assert!(sep_count >= 3, "Should have separations for spots, got {}", sep_count);
-    
+
     // Verify flattening happened
     let warnings: Vec<String> = v["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
     assert!(warnings.iter().any(|w| w.contains("flattened")), "should have flattened: {warnings:?}");
-    
+
     // File size sanity check: with clip deduplication, the file shouldn't be excessively large.
     // Without deduplication, a 1643-subpath clip repeated 57 times would add ~8MB+.
     // With deduplication, each tile gets an intersected clip (much smaller).
     // We can't test exact bytes but can verify the export completes successfully.
     assert!(bytes.len() > 0, "Export should produce output");
+}
+
+/// #6861: Layer opacity, blend modes, sublayers with transparency, and empty transparent layers:
+/// PDF/X-1a, PDF/X-3, and PDF 1.3 automatically flatten and reduce transparency without failing,
+/// and the output contains no transparency dictionary or soft mask.
+#[test]
+fn pdfx_flattens_layer_and_sublayer_transparency() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+
+    // Bottom layer: base artwork
+    let _layer1 = s.doc().unwrap().doc.layers[0].id.0;
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 80}));
+    run(&mut s, "paint.setFill", json!({"color": {"c": 1.0, "m": 0.0, "y": 0.0, "k": 0.0}}));
+
+    // Middle layer with 50% opacity and Multiply blend mode
+    let layer2 = run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 80, "height": 80}));
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0.0, "m": 1.0, "y": 0.0, "k": 0.0}}));
+    run(&mut s, "transparency.set", json!({"ids": [layer2], "opacity": 50, "blendMode": "multiply"}));
+
+    // Sublayer inside layer2 with 70% opacity
+    let sublayer = run(&mut s, "layer.newSublayer", json!({"parent": layer2}))["id"].as_u64().unwrap();
+    run(&mut s, "shape.rectangle", json!({"x": 60, "y": 60, "width": 80, "height": 80}));
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0.0, "m": 0.0, "y": 1.0, "k": 0.0}}));
+    run(&mut s, "transparency.set", json!({"ids": [sublayer], "opacity": 70}));
+
+    // Empty layer with opacity (must not leave /CA or /ca in output)
+    let empty_layer = run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "transparency.set", json!({"ids": [empty_layer], "opacity": 40}));
+
+    for standard in ["pdfX1a", "pdfX3"] {
+        let (text, warnings) = pdf(&mut s, json!({"standard": standard}));
+        assert!(text.starts_with("%PDF-1.3"), "{standard}");
+        assert!(warnings.iter().any(|w| w.contains("flattened")), "{standard}: expected flattening warning");
+        for no in ["/SMask", "/S/Transparency", "/ca ", "/CA "] {
+            assert!(!text.contains(no), "{standard}: forbidden token '{no}' found in text:\n{text}");
+        }
+        // Verify it can be imported back and renders artwork
+        let v = s.execute("document.exportPdf", &json!({"standard": standard})).unwrap();
+        let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+        let imported = vectorcraft_pdf::import(&bytes).unwrap();
+        assert!(!imported.layers.is_empty());
+        let rendered = drawn(&imported);
+        let non_white = rendered.pixels.as_chunks::<4>().0.iter().filter(|p| p[..3].iter().any(|c| *c < 240)).count();
+        assert!(non_white > 1000, "{standard}: flattened artwork failed to render, only {non_white} pixels");
+    }
+
+    // PDF 1.3 export with compatibility: 1.3
+    let (text, warnings) = pdf(&mut s, json!({"compatibility": "1.3", "preserveEditing": false}));
+    assert!(text.starts_with("%PDF-1.3"));
+    assert!(warnings.iter().any(|w| w.contains("flattened")));
+    for no in ["/SMask", "/S/Transparency", "/ca ", "/CA "] {
+        assert!(!text.contains(no), "PDF 1.3: forbidden token '{no}' found in text");
+    }
+}
+
+#[test]
+fn pdf_outlining_does_not_wrap_layer_transparency_into_groups() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    let layer1 = s.doc().unwrap().doc.layers[0].id.0;
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 80}));
+    run(&mut s, "transparency.set", json!({"ids": [layer1], "opacity": 60}));
+
+    let o = crate::cmd::FlattenOptions { text_to_outlines: true, ..Default::default() };
+    let doc = s.doc().unwrap().doc.clone();
+    let flattened = crate::cmd::flatten::flatten_expanded(&doc, &o).unwrap();
+    let resulting_doc = flattened.as_ref().unwrap_or(&doc);
+    assert_eq!(resulting_doc.layers.len(), 1);
+    let l = &resulting_doc.layers[0];
+    assert_eq!(l.opacity, 0.6);
+    assert!(!matches!(l.children().unwrap()[0].kind, vectorcraft_doc::NodeKind::Group { .. }));
 }

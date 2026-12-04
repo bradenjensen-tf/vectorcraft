@@ -1,6 +1,6 @@
 //! Select menu.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
@@ -9,6 +9,7 @@ use vectorcraft_tools::builder::is_live_paint;
 
 use super::object::can_align;
 use super::panelcmds::artboard_at;
+use super::pathops::{hairline_slivers, sliver_width, unmeasured_warning};
 use super::wand::{fill_of, stroke_of};
 use super::{
     CommandSpec, Result, Session, bad, bool_or, checked_id, checked_ids_param, cmd, color_value, has_doc, has_selection, index_opt, ok, str_param,
@@ -76,6 +77,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id} or {ids: [id…]}: each selected one leaves the selection, the others join it; all ids must be non-negative integers naming existing objects → {count, ids} (resulting selection)",
             has_doc,
             toggle
+        ),
+        cmd!(
+            "select.remove",
+            "Remove from Selection",
+            [],
+            None,
+            "{id} or {ids: [id…]}: each one leaves the selection; one inside a selected group or compound path (Direct Selection's Shift-click on it) leaves it too, and the rest of that group stays selected: the outermost selected object around it gives way to the objects inside it on the way down, leaving out hidden and locked objects; an id that is neither selected nor inside a selected object is left alone; all ids must be non-negative integers naming existing objects → {count, ids} (resulting selection)",
+            has_doc,
+            remove
         ),
         cmd!(
             "select.key",
@@ -196,6 +206,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("select.object.strayPoints", "Stray Points", ["Select", "Object"], None, "{}", has_doc, |s, _| by_kind(s, |n| n
             .path_data()
             .is_some_and(|p| p.anchor_count() == 1))),
+        cmd!(
+            "select.object.hairlineSlivers",
+            "Hairline Slivers…",
+            ["Select", "Object"],
+            None,
+            "{width?: pt 0.001..3 (0.03 mm, VectorCraft's own default)} select, in the document or inside the isolated group, the closed paths and compound paths that object.path.cleanUp's hairlineSlivers removes with this sliverWidth: a visible fill, no visible stroke, no effect, and no circle `width` across fits inside the fill; a compound path counts as one object, and hidden and locked objects, objects at 0% opacity and their members, template layers, clipping paths, guides and the members of live and generated art are left out → {count, warning?: how many shapes could not be measured (too complex, or past the run's limit of work) and were left out}",
+            has_doc,
+            select_hairline_slivers
+        ),
         cmd!("select.object.openPaths", "Open Paths", ["Select", "Object"], None, "{}", has_doc, |s, _| by_kind(s, |n| n
             .path_data()
             .is_some_and(|p| !p.is_closed()))),
@@ -308,24 +327,30 @@ pub(crate) fn selectable(d: &Document, iso: Option<NodeId>) -> Vec<NodeId> {
 /// them, leaving out every hidden or locked object with what it holds. `f` returns whether to
 /// visit the objects inside the one it is given.
 pub(crate) fn walk_selectable(d: &Document, iso: Option<NodeId>, mut f: impl FnMut(&Node) -> bool) {
-    fn inside(n: &Node, f: &mut impl FnMut(&Node) -> bool) {
-        if n.visible && !n.locked && f(n) {
+    walk_selectable_in(d, iso, |n, _| f(n));
+}
+
+/// [`walk_selectable`], handing `f` each object with the node that holds it in the tree: its
+/// layer, sublayer, group or other container, or `None` for a top-level layer.
+fn walk_selectable_in(d: &Document, iso: Option<NodeId>, mut f: impl FnMut(&Node, Option<&Node>) -> bool) {
+    fn inside(n: &Node, parent: Option<&Node>, f: &mut impl FnMut(&Node, Option<&Node>) -> bool) {
+        if n.visible && !n.locked && f(n, parent) {
             for c in n.children().into_iter().flatten() {
-                inside(c, f);
+                inside(c, Some(n), f);
             }
         }
     }
-    fn find(n: &Node, tops: &BTreeSet<NodeId>, f: &mut impl FnMut(&Node) -> bool) {
+    fn find(n: &Node, parent: Option<&Node>, tops: &BTreeSet<NodeId>, f: &mut impl FnMut(&Node, Option<&Node>) -> bool) {
         if tops.contains(&n.id) {
-            return inside(n, f);
+            return inside(n, parent, f);
         }
         for c in n.children().into_iter().flatten() {
-            find(c, tops, f);
+            find(c, Some(n), tops, f);
         }
     }
     let tops: BTreeSet<NodeId> = selectable(d, iso).into_iter().collect();
     for l in &d.layers {
-        find(l, &tops, &mut f);
+        find(l, None, &tops, &mut f);
     }
 }
 
@@ -367,6 +392,59 @@ fn is_selectable_within(d: &Document, iso: Option<NodeId>, locks: Option<&Locked
             top.is_some_and(|t| locks.is_none_or(|l| l.is_empty() || !l.holds(t)))
         }
     }
+}
+
+/// The object Next Object Above (`dir` > 0) or Next Object Below selects from `cur`: the nearest
+/// sibling of `cur` in that direction that [`walk_selectable`] visits. Hidden and locked objects
+/// and sublayers are passed over. Only the siblings are read, not the rest of the document.
+fn step_target(d: &Document, iso: Option<NodeId>, cur: NodeId, dir: i64) -> Option<NodeId> {
+    let path = d.index_path(cur)?;
+    let (&idx, up) = path.split_last()?;
+    // The objects that hold `cur` and its siblings, from the top-level layer down.
+    let mut holders = Vec::with_capacity(up.len());
+    let mut siblings = &d.layers;
+    for &i in up {
+        let n = siblings.get(i)?;
+        holders.push(n.as_ref());
+        siblings = n.children()?;
+    }
+    let iso = iso.and_then(|i| d.node(i));
+    let locks = d.locked_artboards();
+    let visits = |n: &Node| walk_visits(&holders, n, iso, &locks);
+    let next = if dir > 0 { siblings.iter().skip(idx + 1).find(|n| visits(n)) } else { siblings.iter().take(idx).rev().find(|n| visits(n)) };
+    next.map(|n| n.id)
+}
+
+/// Whether [`walk_selectable`] visits `n`, read from the objects that hold it: `holders` are its
+/// layer and the sublayers, groups and other containers inside it that hold `n`, outermost first
+/// (its [`Document::ancestry`] without `n`). `iso` is the isolated object. Unlike
+/// [`is_selectable`], it passes over sublayers and the ruler guides of a layer, which the walk
+/// looks through or leaves out.
+fn walk_visits(holders: &[&Node], n: &Node, iso: Option<&Node>, locks: &LockedArtboards) -> bool {
+    let len = holders.len() + 1;
+    let at = |i: usize| holders.get(i).copied().unwrap_or(n);
+    let open = |i: usize| at(i).visible && !at(i).locked;
+    let start = match iso {
+        Some(c) => {
+            let Some(p) = (0..len).find(|&i| at(i).id == c.id) else { return false };
+            if !(0..=p).all(|i| open(i) && !at(i).is_template()) {
+                return false;
+            }
+            // A single object isolated is all there is to select.
+            if !c.is_container() {
+                return p + 1 == len;
+            }
+            p + 1
+        }
+        None => 0,
+    };
+    // The object Select All takes: the first one that is not a layer, inside visible, unlocked
+    // layers and sublayers that are not template layers.
+    let Some(top) = (start..len).find(|&i| !at(i).is_layer()) else { return false };
+    (start..top).all(|i| open(i) && !at(i).is_template())
+        && !at(top).is_ruler_guide()
+        && (top..len).all(open)
+        && (iso.is_some() || locks.is_empty() || !locks.holds(at(top)))
 }
 
 /// The first selected object, in selection order, that [`is_selectable`] accepts.
@@ -460,7 +538,8 @@ fn reselect(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn inverse(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
-    let ids: Vec<NodeId> = selectable(&st.doc, st.isolation).into_iter().filter(|id| !st.selection.contains(*id)).collect();
+    let selected: HashSet<NodeId> = st.selection.objects.iter().copied().collect();
+    let ids: Vec<NodeId> = selectable(&st.doc, st.isolation).into_iter().filter(|id| !selected.contains(id)).collect();
     s.select(|_, sel| sel.set(ids.iter().copied()))?;
     ok()
 }
@@ -468,17 +547,7 @@ fn inverse(s: &mut Session, _: &Value) -> Result<Value> {
 fn step(s: &mut Session, dir: i64) -> Result<Value> {
     let st = s.doc()?;
     let Some(cur) = st.selection.objects.first().copied() else { return ok() };
-    let Some((par, idx, _)) = st.doc.position(cur) else { return ok() };
-    let Some(siblings) = st.doc.children(par) else { return ok() };
-    // The nearest sibling in that direction that `walk_selectable` visits: hidden and locked
-    // objects and sublayers are passed over.
-    let can = selectable_ids(&st.doc, st.isolation);
-    let next = if dir > 0 {
-        siblings.iter().skip(idx + 1).find(|n| can.contains(&n.id))
-    } else {
-        siblings.iter().take(idx).rev().find(|n| can.contains(&n.id))
-    };
-    let Some(id) = next.map(|n| n.id) else { return ok() };
+    let Some(id) = step_target(&st.doc, st.isolation, cur, dir) else { return ok() };
     s.select(|_, sel| sel.set([id]))?;
     ok()
 }
@@ -491,11 +560,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = checked_ids_param(s, p, "ids", "select.add")?;
-    s.select(|_, sel| {
-        for i in ids {
-            sel.add(i);
-        }
-    })?;
+    s.select(|_, sel| sel.add_all(ids))?;
     selection_result(s)
 }
 
@@ -506,9 +571,24 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
         let value = p.get("id").ok_or_else(|| bad("select.toggle", "missing id or ids"))?;
         vec![checked_id(s, value, "select.toggle")?]
     };
-    s.select(|_, sel| {
+    s.select(|_, sel| sel.toggle_all(ids))?;
+    selection_result(s)
+}
+
+fn remove(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "select.remove";
+    let ids = if p.get("ids").is_some() {
+        checked_ids_param(s, p, "ids", C)?
+    } else {
+        let value = p.get("id").ok_or_else(|| bad(C, "missing id or ids"))?;
+        vec![checked_id(s, value, C)?]
+    };
+    s.select(|d, sel| {
         for id in ids {
-            sel.toggle(id);
+            sel.expand_to(d, id);
+            if sel.contains(id) {
+                sel.remove(id);
+            }
         }
     })?;
     selection_result(s)
@@ -888,7 +968,15 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A path selected as a whole has every anchor selected: toggle and add start from them all,
         // but only when no partial anchor selection is active and only on a single isolated object.
-        let whole = sel.contains(id) && sel.partial(id).is_none() && sel.anchors.is_empty() && sel.objects.len() <= 1;
+        // A toggle on a path inside a selected group selects the path itself in the group's place,
+        // beside the group's other objects, and starts from all its anchors. A toggle on a group
+        // member that is itself selected whole (as an earlier toggle in the group leaves the other
+        // members) starts from all its anchors whatever else is selected.
+        let toggle = mode == "toggle";
+        let inside = toggle && sel.expand_to(d, id);
+        let own = sel.contains(id) && sel.partial(id).is_none();
+        let in_group = || d.ancestry(id).is_some_and(|c| c.len() >= 2 && d.node(c[c.len() - 2]).is_some_and(|n| !n.is_layer()));
+        let whole = inside || (own && ((sel.anchors.is_empty() && sel.objects.len() <= 1) || (toggle && in_group())));
         sel.add(id);
         // A segment pick's endpoints aren't selected anchors: start from none of them.
         if sel.segments.remove(&id).is_some() {
@@ -946,8 +1034,7 @@ fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BT
     }
     let mut members = Members::of(sel);
     for (id, refs) in items {
-        // A segment pick's endpoints aren't selected anchors: start from none of them.
-        let segment_pick = sel.segments.remove(&id).is_some();
+        let endpoints = sel.segments.remove(&id).and_then(|segments| segment_endpoints(d, id, &segments, "select.anchorsMany").ok());
         let all: BTreeSet<AnchorRef> =
             d.node(id).and_then(|n| n.path_data()).map(|p| p.anchors().map(|(s, i, _)| (s, i)).collect()).unwrap_or_default();
         // Anything but a path is selected, toggled or deselected as a whole.
@@ -961,8 +1048,10 @@ fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BT
         }
         // From the anchors selected now (all of them for a path selected as a whole).
         let now = match sel.partial(id) {
-            _ if segment_pick => BTreeSet::new(),
-            Some(a) => a.clone(),
+            Some(a) => match &endpoints {
+                Some(endpoints) => a.difference(endpoints).copied().collect(),
+                None => a.clone(),
+            },
             None if members.contains(id) => all.clone(),
             None => BTreeSet::new(),
         };
@@ -1098,7 +1187,9 @@ fn select_color(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "give `fill`, `stroke` or both"));
     }
     let reads_as = |paint: Paint, hex: Option<&str>| hex.is_none_or(|h| paint.color().is_some_and(|c| c.to_hex() == h));
-    select_where(s, C, p, |d, n| paint_reported(d, n) && reads_as(fill_of(n), fill.as_deref()) && reads_as(stroke_of(n).0, stroke.as_deref()))
+    select_where(s, C, p, |_, n, parent| {
+        paint_reported(n, parent) && reads_as(fill_of(n), fill.as_deref()) && reads_as(stroke_of(n).0, stroke.as_deref())
+    })
 }
 
 /// The longest note, in bytes, that Select by Note searches for.
@@ -1219,11 +1310,11 @@ fn fold_case(c: char) -> impl Iterator<Item = char> {
     c.to_lowercase().map(|l| if l == 'ς' { 'σ' } else { l })
 }
 
-/// Does `document.inspect` report a fill and stroke for `n`? A compound path's are its own, though
-/// it holds its members, and its members report none.
-fn paint_reported(d: &Document, n: &Node) -> bool {
+/// Does `document.inspect` report a fill and stroke for `n`, held by `parent`? A compound path's
+/// are its own, though it holds its members, and its members report none.
+fn paint_reported(n: &Node, parent: Option<&Node>) -> bool {
     let compound = |n: &Node| matches!(n.kind, NodeKind::Compound { .. });
-    compound(n) || (!n.is_container() && !d.parent_of(n.id).and_then(|p| d.node(p)).is_some_and(compound))
+    compound(n) || (!n.is_container() && !parent.is_some_and(compound))
 }
 
 /// The object Select > Same compares the others with, and whether isolation mode is inside a
@@ -1260,30 +1351,30 @@ fn same_fill(s: &mut Session, cmd: &str, eq: impl Fn(&Node, &Node) -> bool) -> R
 fn same_in(s: &mut Session, cmd: &str, live_paint: bool, eq: impl Fn(&Node, &Node) -> bool) -> Result<Value> {
     let st = s.doc()?;
     let (refn, members) = same_reference(st, cmd)?;
-    let group = live_paint_group(&st.doc, refn.id);
+    let group = live_paint_group(st.doc.parent_of(refn.id).and_then(|p| st.doc.node(p)));
     let refn = refn.clone();
-    select_where(s, cmd, &json!({}), |d, n| {
-        (!live_paint || live_paint_group(d, n.id) == group) && (if members { !n.is_container() } else { paint_reported(d, n) }) && eq(n, &refn)
-    })
+    select_where(s, cmd, &json!({}), |_, n, parent| same_candidate(n, parent, live_paint, group, members) && eq(n, &refn))
 }
 
-/// The Live Paint group `id` is a face or edge of.
-fn live_paint_group(d: &Document, id: NodeId) -> Option<NodeId> {
-    d.parent_of(id).filter(|p| d.node(*p).is_some_and(is_live_paint))
+/// Whether Select > Same compares `n`, held by `parent`, with its reference: with `live_paint`, only
+/// when `n` is a face or edge of the Live Paint group `group` (or of none, for `None`); in
+/// isolation mode inside a compound path (`members`), any object that is not a container;
+/// otherwise one that [`paint_reported`] accepts.
+fn same_candidate(n: &Node, parent: Option<&Node>, live_paint: bool, group: Option<NodeId>, members: bool) -> bool {
+    (!live_paint || live_paint_group(parent) == group) && (if members { !n.is_container() } else { paint_reported(n, parent) })
+}
+
+/// The Live Paint group an object held by `parent` is a face or edge of.
+fn live_paint_group(parent: Option<&Node>) -> Option<NodeId> {
+    parent.filter(|p| is_live_paint(p)).map(|p| p.id)
 }
 
 /// Select the objects [`walk_selectable`] visits that `f` accepts (not looking inside accepted
-/// ones); Select > Reselect repeats `cmd` with `p`.
-pub(crate) fn select_where(s: &mut Session, cmd: &str, p: &Value, f: impl Fn(&Document, &Node) -> bool) -> Result<Value> {
+/// ones); `f` is given each object with the node that holds it. Select > Reselect repeats `cmd`
+/// with `p`.
+pub(crate) fn select_where(s: &mut Session, cmd: &str, p: &Value, f: impl Fn(&Document, &Node, Option<&Node>) -> bool) -> Result<Value> {
     let st = s.doc()?;
-    let mut ids = vec![];
-    walk_selectable(&st.doc, st.isolation, |n| {
-        if f(&st.doc, n) {
-            ids.push(n.id);
-            return false;
-        }
-        true
-    });
+    let ids = matching(&st.doc, st.isolation, |n, parent| f(&st.doc, n, parent));
     let from = st.selection.objects.clone();
     s.select(|_, sel| sel.set(ids.iter().copied()))?;
     let st = s.doc_mut()?;
@@ -1292,12 +1383,26 @@ pub(crate) fn select_where(s: &mut Session, cmd: &str, p: &Value, f: impl Fn(&Do
     Ok(json!({ "count": st.selection.objects.len() }))
 }
 
+/// The objects [`walk_selectable`] visits that `f` accepts, in paint order, not looking inside
+/// accepted ones. `f` is given each object with the node that holds it.
+fn matching(d: &Document, iso: Option<NodeId>, f: impl Fn(&Node, Option<&Node>) -> bool) -> Vec<NodeId> {
+    let mut ids = vec![];
+    walk_selectable_in(d, iso, |n, parent| {
+        if f(n, parent) {
+            ids.push(n.id);
+            return false;
+        }
+        true
+    });
+    ids
+}
+
 fn same_graphic_style(s: &mut Session, _: &Value) -> Result<Value> {
     let cmd = "select.same.graphicStyle";
     let st = s.doc()?;
     let (refn, _) = same_reference(st, cmd)?;
     let id = super::style::linked_style(&st.doc, refn).map(|g| g.id).ok_or_else(|| bad(cmd, "the selection has no graphic style"))?;
-    select_where(s, cmd, &json!({}), |d, n| n.extras().graphic_style == Some(id) && super::style::linked_style(d, n).is_some())
+    select_where(s, cmd, &json!({}), |d, n, _| n.extras().graphic_style == Some(id) && super::style::linked_style(d, n).is_some())
 }
 
 /// An appearance attribute Select > Same > Appearance Attribute matches.
@@ -1321,7 +1426,7 @@ fn same_attribute(s: &mut Session, p: &Value) -> Result<Value> {
             Attribute::Item(ap.items.iter().rev().find(|i| i.is_fill()).cloned().ok_or_else(|| bad(cmd, "the object has no fill, stroke or effect"))?)
         }
     };
-    select_where(s, cmd, p, |_, n| match &attr {
+    select_where(s, cmd, p, |_, n, _| match &attr {
         Attribute::Item(it) => n.appearance.items.contains(it),
         Attribute::Effect(e) => n.appearance.effects.iter().any(|x| x.id == e.id && x.params == e.params),
     })
@@ -1365,6 +1470,24 @@ fn by_kind(s: &mut Session, f: fn(&Node) -> bool) -> Result<Value> {
     Ok(json!({ "count": s.doc()?.selection.objects.len() }))
 }
 
+/// Select › Object › Hairline Slivers: the objects Clean Up's Hairline Slivers removes
+/// ([`hairline_slivers`]), inside the isolated group while one is isolated.
+fn select_hairline_slivers(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "select.object.hairlineSlivers";
+    let width = sliver_width(p, "width", C)?;
+    let st = s.doc()?;
+    let (d, iso) = (&st.doc, st.isolation);
+    let locks = d.locked_artboards();
+    let found = hairline_slivers(d, width, &|id| is_selectable(d, iso, &locks, id));
+    let warning = unmeasured_warning(found.unmeasured.len());
+    s.select(|_, sel| sel.set(found.ids))?;
+    let count = s.doc()?.selection.objects.len();
+    Ok(match warning {
+        Some(w) => json!({ "count": count, "warning": w }),
+        None => json!({ "count": count }),
+    })
+}
+
 /// Select › Object › Not Aligned to Pixel Grid: the objects that can take the pixel-aligned
 /// property ([`can_align`]) and do not have it. A compound path counts as one object, so the walk
 /// does not look at the paths inside it.
@@ -1380,6 +1503,12 @@ fn not_pixel_aligned(s: &mut Session, _: &Value) -> Result<Value> {
     s.select(|_, sel| sel.set(ids))?;
     Ok(json!({ "count": s.doc()?.selection.objects.len() }))
 }
+
+#[cfg(test)]
+mod same_tests;
+
+#[cfg(test)]
+mod step_tests;
 
 #[cfg(test)]
 mod tests;

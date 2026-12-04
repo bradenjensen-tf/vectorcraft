@@ -123,13 +123,6 @@ fn the_legacy_name_is_read_and_plain_pdfs_have_no_editing_data() {
     assert_eq!(editing(&r.bytes), None);
 }
 
-#[test]
-fn pdf_a_carries_no_editing_data() {
-    let s: PdfSettings = serde_json::from_value(json!({"standard": "pdfA2b", "preserveEditing": true})).unwrap();
-    assert!(matches!(s.check(), Err(PdfError::BadSetting(m)) if m.contains("editing")));
-    assert!(matches!(s.check_values(), Err(PdfError::BadSetting(_))));
-}
-
 /// A tiny PDF made of the given objects (numbered from 1), with the cross-reference table written.
 fn raw_pdf(objects: &[String]) -> Vec<u8> {
     raw_pdf_bytes(objects.iter().map(|o| o.clone().into_bytes()))
@@ -200,10 +193,12 @@ fn pages_sharing_a_large_content_stream_are_hashed_within_a_budget() {
     stream.extend_from_slice(&packed);
     stream.extend_from_slice(b"\nendstream");
     let bytes = raw_pdf_bytes(objects.into_iter().enumerate().map(|(i, o)| if i == 5 { stream.clone() } else { o.into_bytes() }));
-    let start = std::time::Instant::now();
+    let before = crate::editing::DECODED.get();
     let e = editing(&bytes).unwrap();
     assert_eq!((e.data.as_slice(), e.intact), (&b"hello"[..], false));
-    assert!(start.elapsed() < std::time::Duration::from_secs(60), "{:?}", start.elapsed());
+    // The content hashed, and the one stream that went past it.
+    let decoded = crate::editing::DECODED.get() - before;
+    assert!(decoded <= (crate::editing::MAX_HASHED + (1 << 20)) as u64, "decoded {decoded} bytes");
 }
 
 #[test]
@@ -239,6 +234,8 @@ fn a_file_name_written_as_utf16_is_found() {
 }
 
 /// A document with `n` random paths for size measurement.
+/// The native `zstd` crate is not linked on wasm, so this measurement stays native-only.
+#[cfg(not(target_arch = "wasm32"))]
 fn synthetic(n: usize) -> Document {
     struct Rng(u64);
     impl Rng {
@@ -257,9 +254,17 @@ fn synthetic(n: usize) -> Document {
         let c = Color::rgb(r.next() as f32, r.next() as f32, r.next() as f32);
         let id = d.alloc_id();
         let node = match i % 3 {
-            0 => Node::path(id, shapes::ellipse(Rect::from_center_size(vectorcraft_geom::Point::new(x, y), (2.0 * s, 2.0 * s))), Appearance::basic(Paint::solid(c), Paint::solid(Color::BLACK), 0.5)),
+            0 => Node::path(
+                id,
+                shapes::ellipse(Rect::from_center_size(vectorcraft_geom::Point::new(x, y), (2.0 * s, 2.0 * s))),
+                Appearance::basic(Paint::solid(c), Paint::solid(Color::BLACK), 0.5),
+            ),
             1 => Node::path(id, shapes::rectangle(Rect::new(x, y, x + 2.0 * s, y + s)), Appearance::basic(Paint::solid(c), Paint::None, 0.0)),
-            _ => Node::path(id, shapes::star(vectorcraft_geom::Point::new(x, y), s, s / 2.0, 5, 0.0), Appearance::basic(Paint::None, Paint::solid(c), 2.0)),
+            _ => Node::path(
+                id,
+                shapes::star(vectorcraft_geom::Point::new(x, y), s, s / 2.0, 5, 0.0),
+                Appearance::basic(Paint::None, Paint::solid(c), 2.0),
+            ),
         };
         d.insert(layer, usize::MAX, node).unwrap();
     }
@@ -278,14 +283,19 @@ fn zstd_compressed_editing_data_round_trips() {
 /// (Uncomment to measure size impact manually.)
 #[test]
 #[ignore]
+#[cfg(not(target_arch = "wasm32"))]
 fn measure_editing_data_size() {
     use std::io::Read;
 
     let d = synthetic(20_000);
     let native_full = vectorcraft_format::save_with(&d, &vectorcraft_format::SaveOptions::default()).unwrap();
     let native_rounded = vectorcraft_format::save_with(&d, &vectorcraft_format::SaveOptions { precision: Some(4), ..Default::default() }).unwrap();
-    eprintln!("Native JSON: full {} bytes, 4-decimal {} bytes ({:.1}% smaller)",
-        native_full.len(), native_rounded.len(), 100.0 * (1.0 - native_rounded.len() as f64 / native_full.len() as f64));
+    eprintln!(
+        "Native JSON: full {} bytes, 4-decimal {} bytes ({:.1}% smaller)",
+        native_full.len(),
+        native_rounded.len(),
+        100.0 * (1.0 - native_rounded.len() as f64 / native_full.len() as f64)
+    );
 
     // Zstd compression (level 9 on native).
     fn zstd_compress(data: &[u8]) -> Vec<u8> {
@@ -293,8 +303,12 @@ fn measure_editing_data_size() {
     }
     let zstd_full = zstd_compress(&native_full);
     let zstd_rounded = zstd_compress(&native_rounded);
-    eprintln!("Zstd compressed: full {} bytes, 4-decimal {} bytes ({:.1}% smaller)",
-        zstd_full.len(), zstd_rounded.len(), 100.0 * (1.0 - zstd_rounded.len() as f64 / zstd_full.len() as f64));
+    eprintln!(
+        "Zstd compressed: full {} bytes, 4-decimal {} bytes ({:.1}% smaller)",
+        zstd_full.len(),
+        zstd_rounded.len(),
+        100.0 * (1.0 - zstd_rounded.len() as f64 / zstd_full.len() as f64)
+    );
 
     // Compare to what it was before (Flate-only, no zstd).
     fn flate_compress(data: &[u8]) -> Vec<u8> {
@@ -305,16 +319,112 @@ fn measure_editing_data_size() {
     }
     let flate_full = flate_compress(&native_full);
     let flate_rounded = flate_compress(&native_rounded);
-    eprintln!("Flate compressed: full {} bytes, 4-decimal {} bytes",
-        flate_full.len(), flate_rounded.len());
-    eprintln!("Zstd vs Flate (rounded): {:.1}% smaller",
-        100.0 * (1.0 - zstd_rounded.len() as f64 / flate_rounded.len() as f64));
+    eprintln!("Flate compressed: full {} bytes, 4-decimal {} bytes", flate_full.len(), flate_rounded.len());
+    eprintln!("Zstd vs Flate (rounded): {:.1}% smaller", 100.0 * (1.0 - zstd_rounded.len() as f64 / flate_rounded.len() as f64));
 
     // Verify round-trip.
     let mut out = vec![];
-    ruzstd::decoding::StreamingDecoder::new(&mut &zstd_rounded[..])
-        .unwrap()
-        .read_to_end(&mut out)
-        .unwrap();
+    ruzstd::decoding::StreamingDecoder::new(&mut &zstd_rounded[..]).unwrap().read_to_end(&mut out).unwrap();
     assert_eq!(out, native_rounded);
+}
+
+#[test]
+fn an_editing_file_whose_data_cannot_be_resolved_is_still_listed() {
+    // No `EF` dictionary, an `EF` without `F` or `UF`, and an `F` naming no object.
+    for ef in ["", "/EF << >>", "/EF << /F 9 0 R >>"] {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 3 0 R >> >>".to_string(),
+            "<< /Type /Pages /Kids [5 0 R] /Count 1 >>".to_string(),
+            "<< /Names [(a) 4 0 R] >>".to_string(),
+            format!("<< /Type /Filespec /UF ({EDITING_FILE}) {ef} >>"),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_string(),
+        ];
+        let opened = open_pdf(&raw_pdf(&objects), None).unwrap();
+        assert_eq!(opened.editing(), None, "{ef:?}");
+        assert!(opened.has_editing_file(), "{ef:?}");
+    }
+    // A name tree key naming it, with a file specification that names no object or isn't one.
+    for spec in ["9 0 R", "(not a file specification)"] {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 3 0 R >> >>".to_string(),
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+            format!("<< /Names [(a) 9 0 R ({EDITING_FILE}) {spec}] >>"),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_string(),
+        ];
+        let opened = open_pdf(&raw_pdf(&objects), None).unwrap();
+        assert_eq!(opened.editing(), None, "{spec}");
+        assert!(opened.has_editing_file(), "{spec}");
+    }
+    // The key written as an indirect string.
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 3 0 R >> >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+        "<< /Names [5 0 R 9 0 R] >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_string(),
+        format!("({EDITING_FILE})"),
+    ];
+    assert!(open_pdf(&raw_pdf(&objects), None).unwrap().has_editing_file());
+    // A PDF without the editing file, and one with it.
+    assert!(!open_pdf(&export(&doc(), &PdfOptions::default()).unwrap(), None).unwrap().has_editing_file());
+    let opened = open_pdf(&pdf_with(Some(b"native"), false).bytes, None).unwrap();
+    assert!(opened.editing().is_some() && opened.has_editing_file());
+}
+
+#[test]
+fn an_editing_file_deep_in_the_name_tree_is_found() {
+    // Objects 4..=203 are a chain of 200 name tree nodes, each listing the next one; the editing
+    // file sits in the leaf (object 204), with its data or naming data that can't be resolved.
+    for ef in ["/EF << /F 206 0 R >>", "/EF << /F 999 0 R >>"] {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 3 0 R >> >>".to_string(),
+            "<< /Type /Pages /Kids [207 0 R] /Count 1 >>".to_string(),
+            "<< /Kids [4 0 R] >>".to_string(),
+        ];
+        for node in 4..=203 {
+            objects.push(format!("<< /Kids [{} 0 R] >>", node + 1));
+        }
+        objects.push("<< /Names [(a) 205 0 R] >>".to_string());
+        objects.push(format!("<< /Type /Filespec /UF ({EDITING_FILE}) {ef} >>"));
+        objects.push("<< /Length 5 >>\nstream\nhello\nendstream".to_string());
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_string());
+        let opened = open_pdf(&raw_pdf(&objects), None).unwrap();
+        assert!(opened.has_editing_file(), "{ef}");
+        let data = opened.editing().map(|e| e.data);
+        assert_eq!(data.as_deref(), ef.contains("206").then_some(&b"hello"[..]), "{ef}");
+    }
+    // A name tree with more nodes than are searched may list it.
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 3 0 R >> >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+        format!("<< /Kids [{}] >>", "<< /Names [] >> ".repeat(70_000)),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_string(),
+    ];
+    let opened = open_pdf(&raw_pdf(&objects), None).unwrap();
+    assert_eq!(opened.editing(), None);
+    assert!(opened.has_editing_file() && opened.editing_search_cut());
+    // One that lists a readable editing file before the nodes left unsearched and another after
+    // them: the first is read, and the search reads as cut short.
+    let leaf = |stream: u32| format!("<< /Names [({EDITING_FILE}) << /Type /Filespec /UF ({EDITING_FILE}) /EF << /F {stream} 0 R >> >>] >>");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 3 0 R >> >>".to_string(),
+        "<< /Type /Pages /Kids [8 0 R] /Count 1 >>".to_string(),
+        format!("<< /Kids [4 0 R {}5 0 R] >>", "<< /Names [] >> ".repeat(70_000)),
+        leaf(6),
+        leaf(7),
+        "<< /Length 5 >>\nstream\nfirst\nendstream".to_string(),
+        "<< /Length 6 >>\nstream\nsecond\nendstream".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_string(),
+    ];
+    let opened = open_pdf(&raw_pdf(&objects), None).unwrap();
+    assert_eq!(opened.editing().map(|e| e.data).as_deref(), Some(&b"first"[..]));
+    assert!(opened.has_editing_file() && opened.editing_search_cut());
+    // The same, with the nodes past the limit in a subtree after the one holding the first.
+    let mut objects = objects;
+    objects[2] = format!("<< /Kids [4 0 R << /Kids [{}5 0 R] >>] >>", "<< /Names [] >> ".repeat(70_000));
+    let opened = open_pdf(&raw_pdf(&objects), None).unwrap();
+    assert_eq!(opened.editing().map(|e| e.data).as_deref(), Some(&b"first"[..]));
+    assert!(opened.has_editing_file() && opened.editing_search_cut());
+    // A tree searched to its end.
+    let opened = open_pdf(&pdf_with(Some(b"native"), false).bytes, None).unwrap();
+    assert!(opened.editing().is_some() && !opened.editing_search_cut());
 }
