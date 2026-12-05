@@ -5,7 +5,8 @@
 //! Contents (`AIDeformEditModeKey`), a warp's style, bend, distortions and orientation
 //! (`DeformStyle`, `DeformValue`, `DeformHoriz`, `DeformVert`, `Rotate`), with Distort Appearance
 //! the size of the box the contents map from (`AIDeformArtWidthKey`, `AIDeformArtHeightKey`), the
-//! contents in an `X=` … `X+` block (while they are edited, the grid) as `AIDeformArtKey`, and the
+//! contents in an `X=` … `X+` block (in a symbol's art, in the canvas's space with y down; while
+//! they are edited, the grid) as `AIDeformArtKey`, and the
 //! kind (`AIDeformStyle`: 1 a warp, 2 a mesh, 3 a top object); then the distorted art on plain
 //! lines, and the plugin's `XP` after it. A top object's outline is the edge of the grid written
 //! for it, one grid edge to each segment of its sides, a side with fewer segments than the side
@@ -401,7 +402,13 @@ impl Writer<'_> {
         if *editing {
             self.grid(record.grid.as_ref());
         } else if self.open_group("u") {
+            // In a symbol's art, the contents in the dictionary are in the canvas's space, y down.
+            let to_art = self.to_art;
+            if self.in_symbol {
+                self.to_art = Affine::translate(self.canvas_origin) * to_art;
+            }
             self.contents(content, true);
+            self.to_art = to_art;
             self.end_group("U", Xy::PLAIN);
         }
         let block = std::mem::replace(&mut self.body, outer);
@@ -448,15 +455,17 @@ impl Writer<'_> {
     /// An envelope's grid, when it has one, as a gray gradient mesh (`/Mesh X!` … `/End X!`): its
     /// size (`[cols rows] /Size`), then each patch's place (`[col row] /P`), its four corners
     /// (`/N`: gray, opacity, the point, the handle towards the next corner and a weight, the handle
-    /// towards the previous one and a weight, in art space), from its top left one down, across and
-    /// up, and `/E`. One object.
+    /// towards the previous one and a weight, in art space; in a symbol's art, in the space a
+    /// gradient mesh's corners are written in there), from its top left one down, across and up,
+    /// and `/E`. One object.
     fn grid(&mut self, grid: Option<&(usize, usize, Vec<GridPoint>)>) {
         let Some((rows, cols, pts)) = grid else { return };
         if !self.take_objects(1) {
             return;
         }
         let (rows, cols, width) = (*rows, *cols, cols + 1);
-        let to_art = self.to_art;
+        // In a symbol's art, corners are written in the space a gradient mesh's are written in there.
+        let to_art = if self.in_symbol { self.instance_space } else { self.to_art };
         let s = &mut self.body;
         let _ = writeln!(s, "/Mesh X!\n2 /Version X#\n/Cartesian /Type X#\n[{cols} {rows}] /Size X#\n/Data X#\n/DeviceGray /CS X#");
         let num = |s: &mut String, v: f64| {
@@ -486,5 +495,62 @@ impl Writer<'_> {
             }
         }
         s.push_str("/End X!\n");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A closed outline through `points`, each side a straight segment.
+    fn outline(points: &[(f64, f64)]) -> PathData {
+        let mut bp = kurbo::BezPath::new();
+        for (i, &(x, y)) in points.iter().enumerate() {
+            if i == 0 {
+                bp.move_to((x, y));
+            } else {
+                bp.line_to((x, y));
+            }
+        }
+        bp.close_path();
+        PathData::from_bezpath(&bp)
+    }
+
+    fn assert_near(got: Option<Point>, want: (f64, f64)) {
+        let Some(got) = got else { panic!("no grid point") };
+        assert!(got.distance(Point::new(want.0, want.1)) < 1e-9, "{got:?} is not {want:?}");
+    }
+
+    /// A top object with two segments on each side is written as a 2 × 2 grid whose middle point
+    /// blends the four sides' middles less the four corners.
+    #[test]
+    fn a_top_object_with_two_segments_a_side_gets_its_middle_point_from_the_sides() {
+        let path = outline(&[(30.0, 10.0), (100.0, 0.0), (170.0, 10.0), (180.0, 50.0), (170.0, 90.0), (100.0, 90.0), (30.0, 90.0), (30.0, 50.0)]);
+        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 2, 4, 6])) else { panic!("the outline is written as a grid") };
+        assert_eq!((rows, cols), (2, 2));
+        // (100, 0) and (100, 90) halved, (30, 50) and (180, 50) halved, less the corners' mean.
+        assert_near(pts.get(4).map(|q| q.0), (105.0, 45.0));
+    }
+
+    /// Three segments across and two down: each middle point is weighted by its column across and
+    /// its row down, not the other way around.
+    #[test]
+    fn a_top_object_wider_than_it_is_tall_blends_by_column_across_and_row_down() {
+        let path = outline(&[
+            (0.0, 0.0),
+            (40.0, -6.0),
+            (80.0, 4.0),
+            (120.0, 0.0),
+            (126.0, 40.0),
+            (120.0, 80.0),
+            (80.0, 86.0),
+            (40.0, 84.0),
+            (0.0, 80.0),
+            (-4.0, 40.0),
+        ]);
+        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 3, 5, 8])) else { panic!("the outline is written as a grid") };
+        assert_eq!((rows, cols), (2, 3));
+        assert_near(pts.get(5).map(|q| q.0), (39.0 + 1.0 / 3.0, 39.0));
+        assert_near(pts.get(6).map(|q| q.0), (82.0 + 2.0 / 3.0, 45.0));
     }
 }

@@ -5,8 +5,8 @@ use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, Px, WHITE};
 use super::options::FlattenOptions;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, ColorMode, Document, EngineError, FillLayer, FillRule, ImageBlob, ImageObject, Inks,
-    MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, composite, effects, isolated_doc, leaves, outline_strokes, planes_cmyk, po,
-    separate, shape_node, shapes, unique_key,
+    Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, composite, effects, isolated_doc, leaves, outline_strokes,
+    planes_cmyk, po, separate, shape_node, shapes, unique_key,
 };
 
 // ---------- spot color preservation ----------
@@ -51,9 +51,7 @@ fn is_spot_only_opaque(doc: &Document, n: &Node) -> bool {
     // For containers, check all children too
     match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            children.iter().all(|c| is_spot_only_opaque(doc, c))
-        }
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().all(|c| is_spot_only_opaque(doc, c)),
         _ => false,
     }
 }
@@ -64,12 +62,7 @@ fn is_spot_only_opaque(doc: &Document, n: &Node) -> bool {
 /// - Have only spot-linked fills/strokes
 /// - No transparency of their own
 /// - Are at the very top (no non-spot transparent nodes above them in the group)
-fn find_preservable_spot_indices(
-    doc: &Document,
-    g: &[usize],
-    plain: &[Node],
-    see_through: &[bool],
-) -> Vec<usize> {
+fn find_preservable_spot_indices(doc: &Document, g: &[usize], plain: &[Node], see_through: &[bool]) -> Vec<usize> {
     let mut result = vec![];
     // Walk from top to bottom of the group
     for &idx in g.iter().rev() {
@@ -95,19 +88,16 @@ fn find_preservable_spot_indices(
 /// Includes [Registration] which paints every plate (not in doc.swatches but treated as a spot).
 fn collect_spot_names(doc: &Document, nodes: &[Node]) -> Vec<String> {
     let spot_swatches: HashSet<String> = doc.spot_names().into_iter().collect();
-    
+
     let mut found = HashSet::new();
     for n in nodes {
         collect_spots_in_node(&spot_swatches, n, &mut found);
     }
-    
+
     // Return in document swatch order for deterministic export, with [Registration] last if present.
     // Registration is not in doc.swatches but we still need stable order.
     let has_registration = found.remove(vectorcraft_color::swatch::REGISTRATION);
-    let mut result: Vec<String> = doc.swatches_iter()
-        .filter(|w| w.spot && found.contains(&w.name))
-        .map(|w| w.name.clone())
-        .collect();
+    let mut result: Vec<String> = doc.swatches_iter().filter(|w| w.spot && found.contains(&w.name)).map(|w| w.name.clone()).collect();
     if has_registration {
         result.push(vectorcraft_color::swatch::REGISTRATION.to_string());
     }
@@ -120,20 +110,20 @@ fn collect_spots_in_node(spot_swatches: &HashSet<String>, n: &Node, found: &mut 
     if !n.visible {
         return;
     }
-    
+
     for item in &n.appearance.items {
         if let Some(name) = paint_spot_name(item.paint(), spot_swatches) {
             found.insert(name);
         }
     }
-    
+
     // Also check colorize paint for images
     if let Some(colorize) = &n.extras().colorize {
         if let Some(name) = paint_spot_name(colorize, spot_swatches) {
             found.insert(name);
         }
     }
-    
+
     if let Some(children) = n.children() {
         for child in children {
             collect_spots_in_node(spot_swatches, child, found);
@@ -173,7 +163,7 @@ fn recolor_node_for_spot(n: &Node, spot_name: &str) -> Node {
     if !n.visible {
         return n;
     }
-    
+
     // For image nodes: hide them unless their colorize paint is this spot.
     // This prevents images from bleeding into spot plates they don't belong on.
     if matches!(n.kind, NodeKind::Image(_)) {
@@ -194,19 +184,17 @@ fn recolor_node_for_spot(n: &Node, spot_name: &str) -> Node {
         }
         return n;
     }
-    
+
     // Handle appearance items (fills and strokes for most node types).
     // For non-spot paints: if opaque, Normal blend, non-overprint, they should knock out
     // the spot (become white/no-ink). Otherwise they become transparent (Paint::None).
     let mut app = (*n.appearance).clone();
     for item in &mut app.items {
-        let is_knockout = item.opacity() >= 1.0 - 1e-4 
-            && item.blend() == BlendMode::Normal 
-            && !item.overprint();
+        let is_knockout = item.opacity() >= 1.0 - 1e-4 && item.blend() == BlendMode::Normal && !item.overprint();
         *item.paint_mut() = recolor_paint_for_spot(item.paint(), spot_name, is_knockout);
     }
     n.appearance = vectorcraft_doc::Shared::new(app);
-    
+
     // Handle text runs - their fill and stroke paints are separate from appearance items.
     // Text runs have their own overprint settings in CharStyle.
     if let NodeKind::Text(t) = &mut n.kind {
@@ -220,13 +208,13 @@ fn recolor_node_for_spot(n: &Node, spot_name: &str) -> Node {
             r.style.stroke = recolor_paint_for_spot(&r.style.stroke, spot_name, stroke_knockout);
         }
     }
-    
+
     if let Some(children) = n.children_mut() {
         for child in children {
             *child = Arc::new(recolor_node_for_spot(child, spot_name));
         }
     }
-    
+
     n
 }
 
@@ -237,7 +225,7 @@ fn recolor_node_for_spot(n: &Node, spot_name: &str) -> Node {
 fn recolor_paint_for_spot(paint: &Paint, spot_name: &str, knockout: bool) -> Paint {
     // White paint for knockout: 0 ink = white in grayscale
     let white = || Paint::Solid { color: Color::gray(0.0), swatch: None, tint: 1.0 };
-    
+
     match paint {
         // Handle Registration specially: match by is_registration() rather than name comparison
         p if spot_name == vectorcraft_color::swatch::REGISTRATION && p.is_registration() => {
@@ -255,9 +243,10 @@ fn recolor_paint_for_spot(paint: &Paint, spot_name: &str, knockout: bool) -> Pai
             let mut g = g.clone();
             let mut has_spot = false;
             for stop in &mut g.gradient.stops {
-                if stop.swatch.as_deref() == Some(spot_name) 
-                    || (spot_name == vectorcraft_color::swatch::REGISTRATION 
-                        && stop.swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION)) {
+                if stop.swatch.as_deref() == Some(spot_name)
+                    || (spot_name == vectorcraft_color::swatch::REGISTRATION
+                        && stop.swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION))
+                {
                     has_spot = true;
                     stop.color = Color::gray(stop.tint);
                     stop.swatch = None;
@@ -273,16 +262,24 @@ fn recolor_paint_for_spot(paint: &Paint, spot_name: &str, knockout: bool) -> Pai
                     stop.opacity = 0.0;
                 }
             }
-            if has_spot || knockout {
-                Paint::Gradient(g)
+            if has_spot || knockout { Paint::Gradient(g) } else { Paint::None }
+        }
+        // Patterns: if knockout, become white; otherwise transparent
+        Paint::Pattern { .. } => {
+            if knockout {
+                white()
             } else {
                 Paint::None
             }
         }
-        // Patterns: if knockout, become white; otherwise transparent
-        Paint::Pattern { .. } => if knockout { white() } else { Paint::None },
         // Non-spot solid colors: if knockout, become white; otherwise transparent
-        Paint::Solid { .. } => if knockout { white() } else { Paint::None },
+        Paint::Solid { .. } => {
+            if knockout {
+                white()
+            } else {
+                Paint::None
+            }
+        }
         Paint::None => Paint::None,
     }
 }
@@ -321,7 +318,9 @@ fn is_spot_paint(paint: &Paint, spot_names: &HashSet<String>) -> bool {
         // Registration is always treated as a spot (paints every plate)
         p if p.is_registration() => true,
         Paint::Solid { swatch: Some(name), .. } => spot_names.contains(name),
-        Paint::Gradient(g) => g.gradient.stops.iter().any(|s| s.swatch.as_ref().is_some_and(|n| n == vectorcraft_color::swatch::REGISTRATION || spot_names.contains(n))),
+        Paint::Gradient(g) => {
+            g.gradient.stops.iter().any(|s| s.swatch.as_ref().is_some_and(|n| n == vectorcraft_color::swatch::REGISTRATION || spot_names.contains(n)))
+        }
         _ => false,
     }
 }
@@ -349,11 +348,7 @@ fn strip_spot_paint(paint: &Paint, spot_names: &HashSet<String>) -> Paint {
                     all_spot = false;
                 }
             }
-            if all_spot {
-                Paint::None
-            } else {
-                Paint::Gradient(g)
-            }
+            if all_spot { Paint::None } else { Paint::Gradient(g) }
         }
         _ => paint.clone(),
     }
@@ -361,26 +356,16 @@ fn strip_spot_paint(paint: &Paint, spot_names: &HashSet<String>) -> Paint {
 
 /// Render a spot tint image for one spot color.
 /// Returns grayscale pixels where the value is the tint amount (0 = no ink, 255 = full ink).
-fn render_spot_tint(
-    doc: &Document,
-    art: &[Node],
-    spot_name: &str,
-    region: Rect,
-    scale: f64,
-) -> Option<Vec<u8>> {
+fn render_spot_tint(doc: &Document, art: &[Node], spot_name: &str, region: Rect, scale: f64) -> Option<Vec<u8>> {
     let recolored = recolor_for_spot(art, spot_name);
     let tmp = isolated_doc(doc, recolored);
-    
+
     let mut r = vectorcraft_render::Renderer::new();
-    let opts = vectorcraft_render::RenderOptions { 
-        background: Some([255, 255, 255, 255]),
-        skip_templates: true, 
-        ..Default::default() 
-    };
-    
+    let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), skip_templates: true, ..Default::default() };
+
     let img = r.render_region_with(&tmp, region, scale, &opts);
     vectorcraft_doc::cancel::check().ok()?;
-    
+
     // Extract grayscale from the rendered image.
     // The recolored art renders spot tint as grayscale where:
     // - Black (0) = full ink coverage
@@ -398,7 +383,7 @@ fn render_spot_tint(
         let blended = 255 - ((255 - pixel) as u32 * alpha as u32 / 255) as u8;
         tint.push(blended);
     }
-    
+
     Some(tint)
 }
 
@@ -428,8 +413,7 @@ fn grayscale_png(width: u32, height: u32, pixels: &[u8]) -> std::result::Result<
         pixels.to_vec(),
     )
     .map_err(|e| e.to_string())?;
-    craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
-        .map_err(|e| e.to_string())
+    craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).map_err(|e| e.to_string())
 }
 
 // ---------- plan ----------
@@ -630,7 +614,7 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
             out.kept.extend(left.iter().map(|&i| roots[i]));
             continue;
         };
-        
+
         // Try to preserve spot-colored objects at the top of the stacking order as vector.
         // This keeps spot inks from being baked into CMYK. Works for both over-cap (a.whole)
         // and normal rasterization.
@@ -639,16 +623,14 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
                 // Find spot-only nodes at the top that can be preserved
                 // spot_indices contains indices into g (which are indices into roots/plain arrays)
                 let spot_indices = find_preservable_spot_indices(&baked, &g, &plain, &see_through);
-                
+
                 if spot_indices.is_empty() {
                     // No spots to preserve, render everything
                     (render_raster(&baked, &shown(&art), a.rect, a.ppi, a.clip.clone(), o)?, vec![])
                 } else {
                     // Create a set of indices into g that should be excluded
-                    let spot_g_positions: HashSet<usize> = spot_indices.iter()
-                        .filter_map(|&i| g.iter().position(|&gi| gi == i))
-                        .collect();
-                    
+                    let spot_g_positions: HashSet<usize> = spot_indices.iter().filter_map(|&i| g.iter().position(|&gi| gi == i)).collect();
+
                     // Build raster art excluding the preserved spot nodes
                     // shown() transforms composited which is under_shown + g
                     // We need to exclude items at positions (below + spot_g_positions) in composited
@@ -666,25 +648,18 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
                         })
                         .map(|(_, n)| n)
                         .collect();
-                    
-                    let rasters = if raster_art.is_empty() {
-                        vec![]
-                    } else {
-                        render_raster(&baked, &raster_art, a.rect, a.ppi, a.clip.clone(), o)?
-                    };
-                    
+
+                    let rasters = if raster_art.is_empty() { vec![] } else { render_raster(&baked, &raster_art, a.rect, a.ppi, a.clip.clone(), o)? };
+
                     // Collect the preserved spots with their original nodes
-                    let preserved: Vec<(NodeId, Node)> = spot_indices
-                        .iter()
-                        .map(|&i| (roots[i], plain[i].clone()))
-                        .collect();
-                    
+                    let preserved: Vec<(NodeId, Node)> = spot_indices.iter().map(|&i| (roots[i], plain[i].clone())).collect();
+
                     (rasters, preserved)
                 }
             }
             None => (vec![], vec![]),
         };
-        
+
         let lines = match g.as_slice() {
             [i] => Lines::of(&art[*i]),
             _ => None,
@@ -1050,16 +1025,10 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool, has_art_below:
                 // composited: an opaque rectangle would clip that art incorrectly. When art lies
                 // below, skip the clip (the raster keeps its alpha shape from render_raster).
                 if has_art_below {
-                    log::warn!(
-                        "unite_all failed for {} paths with art below, skipping rectangle fallback",
-                        refs.len()
-                    );
+                    log::warn!("unite_all failed for {} paths with art below, skipping rectangle fallback", refs.len());
                     None
                 } else {
-                    log::warn!(
-                        "unite_all failed for {} paths, falling back to bounding rectangle",
-                        refs.len()
-                    );
+                    log::warn!("unite_all failed for {} paths, falling back to bounding rectangle", refs.len());
                     Some(shapes::rectangle(rect))
                 }
             } else if union.is_empty() {
@@ -1076,7 +1045,8 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool, has_art_below:
         Area { rect, ppi, clip: clip.filter(|c| !c.is_empty()), whole: all }
     });
     // Flatten the vector: each region may now produce multiple fills (for overprint stacks)
-    let vector: Regions = vector.into_iter()
+    let vector: Regions = vector
+        .into_iter()
         .flat_map(|(k, fills)| {
             let path = regions[k].path.clone();
             fills.into_iter().map(move |f| (path.clone(), f))
@@ -1154,25 +1124,24 @@ fn region_fills(elems: &[Elem], sources: &[usize], o: &FlattenOptions, cmyk: boo
     let on_page = |p: Px| if o.preserve_alpha { p } else { composite(BlendMode::Normal, WHITE, p) };
     let px = on_page(alone);
     let rgb = [px[0], px[1], px[2]];
-    // The K plane composites the same way.
+    // The K plane composites the same way. A fresh composer keeps the colour plane's fill
+    // stack, which the spot plates below read.
     let k = cmyk.then(|| {
-        c.plane = 1;
-        Composer { sources, top: None, fill_stack: vec![], plane: 1 }.eval(elems, CLEAR)[0]
+        let px = Composer { sources, top: None, fill_stack: vec![], plane: 1 }.eval(elems, CLEAR);
+        on_page(px)[0]
     });
-    
+
     // When preserve_overprints is on, preserve spot fills as separate regions
     // so each spot gets its own separation plate in the output.
     if o.preserve_overprints && !c.fill_stack.is_empty() {
-        let is_spot = |f: &Fill| {
-            matches!(&f.paint, Paint::Solid { swatch: Some(_), .. }) || f.paint.is_registration()
-        };
+        let is_spot = |f: &Fill| matches!(&f.paint, Paint::Solid { swatch: Some(_), .. }) || f.paint.is_registration();
         let is_opaque_normal = |f: &Fill| f.opacity >= 1.0 - 1e-4 && f.blend == BlendMode::Normal;
-        
+
         // Collect ALL opaque Normal spot fills from the entire stack.
         let mut spot_regions: Vec<RegionFill> = vec![];
         // Track the topmost non-overprinting fill (the base).
         let mut base_fill: Option<&Fill> = None;
-        
+
         for f in &c.fill_stack {
             if is_opaque_normal(f) {
                 if is_spot(f) {
@@ -1185,13 +1154,13 @@ fn region_fills(elems: &[Elem], sources: &[usize], o: &FlattenOptions, cmyk: boo
                 }
             }
         }
-        
+
         if !spot_regions.is_empty() {
             // Emit base + spots. The base is the last non-overprinting fill (if any).
             // Don't use the fully composited `px` as it would include spot contributions
             // which would then be double-painted when spots are emitted with overprint.
             let mut regions = vec![];
-            
+
             if let Some(base) = base_fill {
                 if is_spot(base) {
                     // Base is itself a spot - it's already in spot_regions, nothing more needed
@@ -1209,14 +1178,14 @@ fn region_fills(elems: &[Elem], sources: &[usize], o: &FlattenOptions, cmyk: boo
                     regions.push(RegionFill { paint: Paint::solid(color), alpha: 1.0, overprint: false });
                 }
             }
-            
+
             regions.extend(spot_regions);
             if !regions.is_empty() {
                 return regions;
             }
         }
     }
-    
+
     // Single fill: use the composited result
     let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
     let same = |f: &Fill| px[3] >= 1.0 - 1e-4 && near(&f.planes[0], &rgb) && k.is_none_or(|k| near(&f.planes[1][..1], &[k]));
@@ -1242,20 +1211,17 @@ fn region_fills(elems: &[Elem], sources: &[usize], o: &FlattenOptions, cmyk: boo
 fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<PathData>, o: &FlattenOptions) -> Result<Vec<Raster>> {
     let scale = ppi / 72.0;
     let tiles = compute_tiles(rect, scale);
-    
+
     let mut rasters = vec![];
     for tile_rect in tiles {
         let tile = render_single_tile(doc, art, tile_rect, scale, &clip, o)?;
         rasters.push(tile);
     }
-    
+
     if rasters.len() > 1 {
-        log::info!(
-            "Rendered {:.0}×{:.0} pt area at {:.0} ppi as {} tiles to preserve resolution",
-            rect.width(), rect.height(), ppi, rasters.len()
-        );
+        log::info!("Rendered {:.0}×{:.0} pt area at {:.0} ppi as {} tiles to preserve resolution", rect.width(), rect.height(), ppi, rasters.len());
     }
-    
+
     Ok(rasters)
 }
 
@@ -1265,17 +1231,15 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
 fn compute_tiles(rect: Rect, scale: f64) -> Vec<Rect> {
     let px = 1.0 / scale;
     let rect = rect.inflate(px, px);
-    
+
     let total_width_px = (rect.width() * scale).ceil() as u64;
     let total_height_px = (rect.height() * scale).ceil() as u64;
-    
+
     let max_side = u64::from(vectorcraft_render::MAX_RASTER_SIDE) - 4;
     let max_pixels = MAX_PIXELS as u64;
-    
-    let fits_single = total_width_px <= max_side 
-        && total_height_px <= max_side 
-        && total_width_px * total_height_px <= max_pixels;
-    
+
+    let fits_single = total_width_px <= max_side && total_height_px <= max_side && total_width_px * total_height_px <= max_pixels;
+
     if fits_single {
         let region = Rect::new(
             rect.x0,
@@ -1285,13 +1249,13 @@ fn compute_tiles(rect: Rect, scale: f64) -> Vec<Rect> {
         );
         return vec![region];
     }
-    
+
     let tile_side = tile_size_for_budget(max_pixels, max_side);
     let tile_pts = tile_side as f64 / scale;
-    
+
     let cols = ((rect.width() / tile_pts).ceil() as usize).max(1);
     let rows = ((rect.height() / tile_pts).ceil() as usize).max(1);
-    
+
     let mut tiles = vec![];
     for row in 0..rows {
         for col in 0..cols {
@@ -1299,17 +1263,12 @@ fn compute_tiles(rect: Rect, scale: f64) -> Vec<Rect> {
             let y0 = rect.y0 + row as f64 * tile_pts;
             let x1 = (x0 + tile_pts).min(rect.x1);
             let y1 = (y0 + tile_pts).min(rect.y1);
-            
-            let tile_rect = Rect::new(
-                x0,
-                y0,
-                x0 + ((x1 - x0) * scale).ceil().max(1.0) / scale,
-                y0 + ((y1 - y0) * scale).ceil().max(1.0) / scale,
-            );
+
+            let tile_rect = Rect::new(x0, y0, x0 + ((x1 - x0) * scale).ceil().max(1.0) / scale, y0 + ((y1 - y0) * scale).ceil().max(1.0) / scale);
             tiles.push(tile_rect);
         }
     }
-    
+
     tiles
 }
 
@@ -1324,23 +1283,21 @@ fn render_single_tile(doc: &Document, art: &[Node], tile_rect: Rect, scale: f64,
     let px = 1.0 / scale;
     // Whether there's an original clip (determines opaque path eligibility, independent of tile_clip)
     let has_clip = clip.is_some();
-    
+
     // Intersect the clip with this tile's rect. For tiles fully inside the clip,
     // we can skip the clip entirely (saves repeating the full clip path).
     // For partial coverage, we emit only the intersected portion.
     let tile_clip = clip.as_ref().and_then(|c| {
-        let offset_clip = Some(po::offset_path(c, px, po::Join::Miter, 4.0))
-            .filter(|g| !g.is_empty())
-            .unwrap_or_else(|| c.clone());
-        
+        let offset_clip = Some(po::offset_path(c, px, po::Join::Miter, 4.0)).filter(|g| !g.is_empty()).unwrap_or_else(|| c.clone());
+
         let tile_inflated = tile_rect.inflate(px, px);
         let tile_path = shapes::rectangle(tile_inflated);
-        
+
         // Always intersect the clip with the tile rect to get only the relevant portion.
         // This is the key optimization: instead of repeating the full N-subpath clip for each tile,
         // we emit only the intersection (which is typically just the tile rect or a simple shape).
         let intersected = po::boolean(&offset_clip, FillRule::NonZero, &tile_path, FillRule::NonZero, po::BoolOp::Intersect);
-        
+
         // Check if the tile is fully inside the clip using proper geometric containment:
         // If (clip ∩ tile) == tile, then the tile is fully inside the clip.
         // We verify this by checking if the difference (tile - intersected) is empty.
@@ -1358,7 +1315,7 @@ fn render_single_tile(doc: &Document, art: &[Node], tile_rect: Rect, scale: f64,
                 }
             }
         }
-        
+
         // Return the intersected clip (smaller than full clip) if it's non-empty
         if !intersected.is_empty() {
             Some(intersected)
@@ -1367,31 +1324,23 @@ fn render_single_tile(doc: &Document, art: &[Node], tile_rect: Rect, scale: f64,
             Some(offset_clip)
         }
     });
-    
+
     let xf = Affine::translate(tile_rect.origin().to_vec2()) * Affine::scale(1.0 / scale);
     let tmp = isolated_doc(doc, art.to_vec());
     let mut r = vectorcraft_render::Renderer::new();
     // Opaque path eligibility: based on original clip presence, NOT tile_clip presence.
     // A tile fully inside the clip still needs the opaque CMYK path for X-1a compliance.
     let no_alpha = o.no_transparency.is_some() && has_clip && !o.preserve_alpha;
-    
-    let spot_names = if no_alpha && doc.color_mode == ColorMode::Cmyk {
-        collect_spot_names(doc, art)
-    } else {
-        vec![]
-    };
-    
+
+    let spot_names = if no_alpha && doc.color_mode == ColorMode::Cmyk { collect_spot_names(doc, art) } else { vec![] };
+
     if no_alpha && doc.color_mode == ColorMode::Cmyk {
         let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, ..Default::default() };
-        
+
         // Strip spot colors from art for the process tile. Spots get their own tint images.
-        let process_art = if spot_names.is_empty() {
-            art.to_vec()
-        } else {
-            strip_spots_for_process(art, doc)
-        };
+        let process_art = if spot_names.is_empty() { art.to_vec() } else { strip_spots_for_process(art, doc) };
         let process_tmp = isolated_doc(doc, process_art);
-        
+
         let inks = r.render_region_inks(&process_tmp, tile_rect, scale, &opts);
         vectorcraft_doc::cancel::check()?;
         let (width, height) = vectorcraft_render::region_pixels(tile_rect, scale);
@@ -1406,21 +1355,17 @@ fn render_single_tile(doc: &Document, art: &[Node], tile_rect: Rect, scale: f64,
                     }
                     let alternate = spot_alternate(doc, spot_name);
                     if let Ok(png) = grayscale_png(width, height, &tint_pixels) {
-                        spot_images.push(SpotImage {
-                            name: spot_name.clone(),
-                            alternate,
-                            blob: ImageBlob::new("image/png", png),
-                        });
+                        spot_images.push(SpotImage { name: spot_name.clone(), alternate, blob: ImageBlob::new("image/png", png) });
                     }
                 }
             }
             return Ok(Raster { blob, width, height, xf, clip: tile_clip, spot_images });
         }
     }
-    
+
     let mut img = r.render_region(&tmp, tile_rect, scale, !o.preserve_alpha);
     vectorcraft_doc::cancel::check()?;
-    
+
     if no_alpha {
         for p in img.pixels.as_chunks_mut::<4>().0 {
             p[3] = 255;
@@ -1458,8 +1403,19 @@ fn render_single_tile(doc: &Document, art: &[Node], tile_rect: Rect, scale: f64,
             }
         }
     }
-    
-    let png = img.to_png().map_err(|e| EngineError::Other(format!("Flatten Transparency: {e}")))?;
+    // The PNG is written with fast compression: the exports that flatten (EPS, PDF 1.3) decode it
+    // again right away. The clip is this tile's intersection, not the whole sheet.
+    let raw = craft_image_codecs::Image::from_raw(
+        img.width,
+        img.height,
+        craft_image_codecs::ChannelLayout::Rgba,
+        craft_image_codecs::SampleType::U8,
+        img.to_straight(),
+    )
+    .map_err(|e| EngineError::Other(format!("Flatten Transparency: {e}")))?;
+    let opts = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
+    let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &opts)
+        .map_err(|e| EngineError::Other(format!("Flatten Transparency: {e}")))?;
     Ok(Raster { blob: ImageBlob::new("image/png", png), width: img.width, height: img.height, xf, clip: tile_clip, spot_images: vec![] })
 }
 
@@ -1470,7 +1426,7 @@ fn raster_scale(rect: Rect, ppi: f64) -> f64 {
     let requested_scale = ppi / 72.0;
     let pixel_capped_scale = (MAX_PIXELS / (rect.width() * rect.height()).max(1.0)).sqrt();
     let side_capped_scale = (f64::from(vectorcraft_render::MAX_RASTER_SIDE) - 4.0) / rect.width().max(rect.height()).max(1.0);
-    
+
     requested_scale.min(pixel_capped_scale).min(side_capped_scale)
 }
 
@@ -1526,25 +1482,138 @@ pub(crate) fn flatten_document(doc: &Document, o: &FlattenOptions) -> Result<Opt
     Ok(flatten_expanded(expanded.as_ref().unwrap_or(doc), o)?.or(expanded))
 }
 
+fn has_layer_container_transparency(n: &Node) -> bool {
+    !n.has_default_transparency() || n.children().into_iter().flatten().any(|c| c.is_layer() && has_layer_container_transparency(c))
+}
+
 /// [`flatten_document`] for `doc` whose pattern tile images were expanded already
 /// ([`expand_transparent_tile_images`]).
 pub(crate) fn flatten_expanded(doc: &Document, o: &FlattenOptions) -> Result<Option<Document>> {
     let outlining = o.text_to_outlines || o.strokes_to_outlines || !o.preserve_overprints;
-    if !outlining && !doc.layers.iter().any(|l| o.shows_transparency(doc, l) || o.draws_see_through_image(l)) {
-        return Ok(None);
-    }
-    let mut roots = vec![];
-    for l in doc.layers.iter().filter(|l| l.visible && !matches!(l.kind, NodeKind::Layer { template: true, .. })) {
-        let children = l.children().map_or(&[][..], Vec::as_slice);
-        roots.extend(children.iter().skip(usize::from(l.clips())).filter(|c| c.visible && !c.is_ruler_guide()).map(|c| c.id));
-    }
-    let plan = plan(doc, &roots, o, true)?;
-    if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
+    let needs_flatten = outlining
+        || doc.layers.iter().any(|l| {
+            (o.no_transparency.is_some() && has_layer_container_transparency(l)) || o.shows_transparency(doc, l) || o.draws_see_through_image(l)
+        });
+    if !needs_flatten {
         return Ok(None);
     }
     let mut d = doc.clone();
+    let changed = o.no_transparency.is_some() && normalize_layer_transparency(&mut d, o);
+    let mut roots = vec![];
+    for l in d.layers.iter().filter(|l| l.visible && !matches!(l.kind, NodeKind::Layer { template: true, .. })) {
+        let children = l.children().map_or(&[][..], Vec::as_slice);
+        roots.extend(children.iter().skip(usize::from(l.clips())).filter(|c| c.visible && !c.is_ruler_guide()).map(|c| c.id));
+    }
+    let plan = plan(&d, &roots, o, true)?;
+    if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
+        if changed {
+            if o.no_transparency.is_some() {
+                for l in &mut d.layers {
+                    sanitize_container_transparency(Arc::make_mut(l));
+                }
+            }
+            return Ok(Some(d));
+        }
+        return Ok(None);
+    }
     apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o)?;
+    if o.no_transparency.is_some() {
+        for l in &mut d.layers {
+            sanitize_container_transparency(Arc::make_mut(l));
+        }
+    }
     Ok(Some(d))
+}
+
+/// Flatten and normalize container-level transparency (on layers and sublayers) into groups
+/// so that the flattener's plan includes them and leaves no container transparency behind.
+fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
+    if o.no_transparency.is_none() {
+        return false;
+    }
+    let mut changed = false;
+    let mut layers = std::mem::take(&mut d.layers);
+    for l in &mut layers {
+        changed |= normalize_node_transparency(d, Arc::make_mut(l));
+    }
+    d.layers = layers;
+    changed
+}
+
+fn clear_transparency(n: &mut Node) {
+    n.opacity = 1.0;
+    n.blend = BlendMode::Normal;
+    n.isolate = false;
+    n.knockout = Knockout::Neutral;
+    n.knockout_shape = false;
+    n.extras_mut().mask = None;
+    n.appearance = Appearance::default().into();
+}
+
+fn normalize_node_transparency(d: &mut Document, n: &mut Node) -> bool {
+    let mut changed = false;
+    let is_layer = n.is_layer();
+    let clips = n.clips();
+
+    if let Some(children) = n.children_mut() {
+        for c in children.iter_mut() {
+            if c.is_layer() {
+                changed |= normalize_node_transparency(d, Arc::make_mut(c));
+            }
+        }
+    }
+
+    let has_transparency = !n.has_default_transparency() || n.shows_own_transparency();
+
+    if is_layer && has_transparency {
+        let children = n.children().map_or(&[][..], Vec::as_slice);
+        let (guides, art): (Vec<_>, Vec<_>) = children.iter().cloned().partition(|c| c.is_ruler_guide());
+
+        if art.is_empty() {
+            clear_transparency(n);
+            n.set_clips(false);
+            changed = true;
+        } else {
+            let mut g = Node::group(d.alloc_id(), art);
+            if clips {
+                g.set_clips(true);
+            }
+            g.opacity = n.opacity;
+            g.blend = n.blend;
+            g.isolate = n.isolate;
+            g.knockout = n.knockout;
+            g.knockout_shape = n.knockout_shape;
+            g.appearance = n.appearance.clone();
+            g.extras_mut().mask = n.extras_mut().mask.take();
+
+            n.set_clips(false);
+            clear_transparency(n);
+
+            let mut new_children = vec![Arc::new(g)];
+            new_children.extend(guides);
+            if let Some(ch) = n.children_mut() {
+                *ch = new_children;
+            }
+            changed = true;
+        }
+    } else if is_layer && !n.visible {
+        clear_transparency(n);
+    }
+
+    changed
+}
+
+fn sanitize_container_transparency(n: &mut Node) {
+    if n.is_container() {
+        clear_transparency(n);
+        if let Some(children) = n.children_mut() {
+            for c in children.iter_mut() {
+                if c.is_container() {
+                    sanitize_container_transparency(Arc::make_mut(c));
+                }
+            }
+        }
+    }
 }
 
 // ---------- apply ----------
@@ -1730,7 +1799,7 @@ fn kept_seen(_: &Node) {}
 fn raster_nodes(d: &mut Document, r: Raster) -> Vec<Node> {
     // Collect all images for this tile (main + spots) so they can share one clip group
     let mut images = vec![];
-    
+
     // Main CMYK image
     let key = unique_key(d, "flattened");
     d.images.insert(key.clone(), r.blob);
@@ -1747,13 +1816,13 @@ fn raster_nodes(d: &mut Document, r: Raster) -> Vec<Node> {
         })),
     );
     images.push(image);
-    
+
     // Spot tint images: each is a grayscale image colorized with the spot color
     // Output: the coverage shows where the ink goes, colorize makes it print as that spot
     for spot in r.spot_images {
         let key = unique_key(d, &format!("spot_{}", spot.name.replace(' ', "_")));
         d.images.insert(key.clone(), spot.blob);
-        
+
         // Create a solid paint linked to the spot swatch at 100% tint.
         // The grayscale pixels in the image act as the tint amount.
         let colorize = Paint::Solid {
@@ -1761,7 +1830,7 @@ fn raster_nodes(d: &mut Document, r: Raster) -> Vec<Node> {
             swatch: Some(spot.name.clone()),
             tint: 1.0,
         };
-        
+
         let mut spot_image = Node::new(
             d.alloc_id(),
             NodeKind::Image(Box::new(ImageObject {
@@ -1775,14 +1844,14 @@ fn raster_nodes(d: &mut Document, r: Raster) -> Vec<Node> {
             })),
         );
         spot_image.extras_mut().colorize = Some(Box::new(colorize));
-        
+
         // Set overprint for spot images so they composite correctly with CMYK underneath
         for item in &mut spot_image.appearance.items {
             *item.overprint_mut() = true;
         }
         images.push(spot_image);
     }
-    
+
     // If there's a clip, wrap all images in a single shared clip group
     match r.clip {
         Some(path) if !images.is_empty() => {
@@ -1873,11 +1942,16 @@ fn drop_own_overprints(n: &mut Node) {
                 (r.style.overprint_fill, r.style.overprint_stroke) = (false, false);
             }
         }
+        // An image keeps the flag after its color is removed, and a later color would overprint.
+        if n.extras().colorize_overprint {
+            n.extras_mut().colorize_overprint = false;
+        }
     }
 }
 
 fn overprints(n: &Node) -> bool {
     n.appearance.items.iter().any(AppearanceItem::overprint)
+        || n.extras().colorize_overprint
         || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
 }
 
@@ -2212,58 +2286,65 @@ mod tests {
         s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
         // Create a spot swatch
         s.execute("swatch.new", &json!({"name": "SpotInk", "color": {"c": 0, "m": 100, "y": 0, "k": 0}, "spot": true})).unwrap();
-        
+
         // Create many overlapping transparent shapes to trigger over-cap
         // FlattenOptions::REGION_CAP is about 3900, so we need enough shapes to exceed that
         let mut trans_ids = vec![];
         for i in 0..50 {
-            let id = s.execute("shape.rectangle", &json!({
-                "x": 10.0 + (i as f64 * 0.5), 
-                "y": 10.0 + (i as f64 * 0.5), 
-                "width": 20, 
-                "height": 20
-            })).unwrap()["id"].as_u64().unwrap();
+            let id = s
+                .execute(
+                    "shape.rectangle",
+                    &json!({
+                        "x": 10.0 + (i as f64 * 0.5),
+                        "y": 10.0 + (i as f64 * 0.5),
+                        "width": 20,
+                        "height": 20
+                    }),
+                )
+                .unwrap()["id"]
+                .as_u64()
+                .unwrap();
             s.execute("paint.setStroke", &json!({"none": true, "ids": [id]})).unwrap();
             s.execute("transparency.set", &json!({"ids": [id], "opacity": 90})).unwrap();
             trans_ids.push(NodeId(id));
         }
-        
+
         // Create a spot-colored shape on top (last in stacking order)
         let spot_id = s.execute("shape.rectangle", &json!({"x": 15, "y": 15, "width": 15, "height": 15})).unwrap()["id"].as_u64().unwrap();
         s.execute("paint.setFill", &json!({"swatch": "SpotInk", "ids": [spot_id]})).unwrap();
         s.execute("paint.setStroke", &json!({"none": true, "ids": [spot_id]})).unwrap();
         let spot_node = NodeId(spot_id);
-        
+
         // Create another spot shape that overlaps the transparent group
         let spot_id2 = s.execute("shape.rectangle", &json!({"x": 25, "y": 25, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
         s.execute("paint.setFill", &json!({"swatch": "SpotInk", "ids": [spot_id2]})).unwrap();
         s.execute("paint.setStroke", &json!({"none": true, "ids": [spot_id2]})).unwrap();
         let spot_node2 = NodeId(spot_id2);
-        
-        let o = FlattenOptions { 
-            no_transparency: Some(Default::default()), 
-            balance: 100.0,  // High balance to try to keep vector, but we'll exceed the region cap
-            ..FlattenOptions::default() 
+
+        let o = FlattenOptions {
+            no_transparency: Some(Default::default()),
+            balance: 100.0, // High balance to try to keep vector, but we'll exceed the region cap
+            ..FlattenOptions::default()
         };
-        
+
         let doc = &s.doc().unwrap().doc;
         let all_roots: Vec<NodeId> = trans_ids.iter().copied().chain([spot_node, spot_node2]).collect();
         let p = plan(doc, &all_roots, &o, true).unwrap();
-        
+
         // With spot preservation, the spot nodes should be preserved even if the group goes over-cap
         // Check that at least one flat group has preserved spots
         let has_preserved = p.flat.iter().any(|f| !f.preserved_spots.is_empty());
         // The preserved spots should include our spot nodes
-        let preserved_ids: Vec<NodeId> = p.flat.iter()
-            .flat_map(|f| f.preserved_spots.iter().map(|(id, _)| *id))
-            .collect();
-        
+        let preserved_ids: Vec<NodeId> = p.flat.iter().flat_map(|f| f.preserved_spots.iter().map(|(id, _)| *id)).collect();
+
         // Note: This test verifies the basic mechanism. The actual preservation depends on
         // whether the spot nodes are at the very top and don't interact with transparency.
         // In this test setup, spot_node and spot_node2 are on top, so they should be preserved.
         if has_preserved {
-            assert!(preserved_ids.contains(&spot_node) || preserved_ids.contains(&spot_node2),
-                "preserved spots should include at least one of the spot nodes");
+            assert!(
+                preserved_ids.contains(&spot_node) || preserved_ids.contains(&spot_node2),
+                "preserved spots should include at least one of the spot nodes"
+            );
         }
     }
 }
@@ -2271,12 +2352,6 @@ mod tests {
 /// Test helper: render spot tint for a spot color.
 /// Returns grayscale pixels where 0 = full ink, 255 = no ink.
 #[cfg(test)]
-pub fn render_spot_tint_test(
-    doc: &Document,
-    art: &[Node],
-    spot_name: &str,
-    region: Rect,
-    scale: f64,
-) -> Vec<u8> {
+pub fn render_spot_tint_test(doc: &Document, art: &[Node], spot_name: &str, region: Rect, scale: f64) -> Vec<u8> {
     render_spot_tint(doc, art, spot_name, region, scale).unwrap_or_default()
 }

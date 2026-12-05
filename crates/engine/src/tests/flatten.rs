@@ -350,6 +350,41 @@ fn gradients_rasterize_and_flat_areas_stay_vector() {
     }
 }
 
+/// A rasterized area is stored as a PNG written with fast compression: its zlib header (RFC 1950)
+/// gives compression level 0, the fastest.
+#[test]
+fn rasterized_areas_are_png_with_fast_compression() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+    run(
+        &mut s,
+        "paint.setFill",
+        json!({"ids": [g], "gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}}),
+    );
+    run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 40}));
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 1);
+    let mut keys = vec![];
+    node(&s, ids[0]).walk(&mut |c| {
+        if let NodeKind::Image(im) = &c.kind {
+            keys.push(im.key.clone());
+        }
+    });
+    let [key] = &keys[..] else { panic!("one image: {keys:?}") };
+    let png = &s.doc().unwrap().doc.images[key].bytes;
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "a PNG");
+    let mut at = 8;
+    let level = loop {
+        let (Some(len), Some(kind)) = (png.get(at..at + 4), png.get(at + 4..at + 8)) else { panic!("a PNG with image data") };
+        if kind == b"IDAT" {
+            break png[at + 9] >> 6;
+        }
+        at += 12 + u32::from_be_bytes(len.try_into().unwrap()) as usize;
+    };
+    assert_eq!(level, 0, "zlib FLEVEL of the stored PNG");
+}
+
 #[test]
 fn a_long_rasterized_area_is_placed_whole() {
     let _settings = settings_lock();
@@ -734,8 +769,7 @@ fn region_cap_prevents_too_many_regions() {
     run(&mut s, "select.all", json!({}));
     run(&mut s, "transparency.set", json!({"opacity": 50}));
     let (_, vector, _) = flatten(&mut s, json!({"balance": 100}));
-    assert!(vector as usize <= FlattenOptions::REGION_CAP,
-        "vector regions {} should not exceed cap {}", vector, FlattenOptions::REGION_CAP);
+    assert!(vector as usize <= FlattenOptions::REGION_CAP, "vector regions {} should not exceed cap {}", vector, FlattenOptions::REGION_CAP);
 }
 
 /// Over-cap groups (rasterized whole) with no_transparency set must be opaque: they get a clip
@@ -844,11 +878,15 @@ fn cmyk_session_with_spot(spot_name: &str, cmyk: [f32; 4]) -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
     // Add a spot swatch using swatch.new.
-    s.execute("swatch.new", &json!({
-        "name": spot_name,
-        "spot": true,
-        "color": {"c": cmyk[0], "m": cmyk[1], "y": cmyk[2], "k": cmyk[3]}
-    })).unwrap();
+    s.execute(
+        "swatch.new",
+        &json!({
+            "name": spot_name,
+            "spot": true,
+            "color": {"c": cmyk[0], "m": cmyk[1], "y": cmyk[2], "k": cmyk[3]}
+        }),
+    )
+    .unwrap();
     s
 }
 
@@ -858,20 +896,20 @@ fn cmyk_session_with_spot(spot_name: &str, cmyk: [f32; 4]) -> Session {
 fn spot_under_transparent_overlay_creates_spot_image() {
     let _settings = settings_lock();
     let mut s = cmyk_session_with_spot("Gold", [0.0, 0.2, 0.8, 0.1]);
-    
+
     // Create a spot-filled rectangle.
     let spot_id = run(&mut s, "shape.rectangle", json!({"x": 20.0, "y": 20.0, "width": 60.0, "height": 60.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [spot_id], "swatch": "Gold"}));
     run(&mut s, "paint.setStroke", json!({"ids": [spot_id], "none": true}));
-    
+
     // Create a semi-transparent overlay above it.
     let overlay_id = run(&mut s, "shape.rectangle", json!({"x": 40.0, "y": 40.0, "width": 60.0, "height": 60.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [overlay_id], "color": "#ff0000"}));
     run(&mut s, "paint.setStroke", json!({"ids": [overlay_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [overlay_id], "opacity": 50}));
-    
+
     run(&mut s, "select.all", json!({}));
-    
+
     // Use flatten_document directly with proper no_transparency option.
     // The JSON command doesn't expose no_transparency - it's set internally for PDF/X export.
     let doc = &s.doc().unwrap().doc;
@@ -880,7 +918,7 @@ fn spot_under_transparent_overlay_creates_spot_image() {
     options.clip_complex_regions = true;
     options.balance = 0.0;
     let flat = crate::cmd::flatten::flatten_document(doc, &options).unwrap().unwrap();
-    
+
     // Verify spot images are created by checking for colorized images.
     let mut total_images = 0;
     let mut colorized_images = 0;
@@ -903,21 +941,21 @@ fn spot_under_transparent_overlay_creates_spot_image() {
 fn spot_multiply_blend_creates_spot_image() {
     let _settings = settings_lock();
     let mut s = cmyk_session_with_spot("Silver", [0.1, 0.1, 0.1, 0.3]);
-    
+
     // Create a cyan base rectangle with some opacity to trigger flattening.
     let base_id = run(&mut s, "shape.rectangle", json!({"x": 20.0, "y": 20.0, "width": 80.0, "height": 80.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [base_id], "color": {"c": 1.0, "m": 0.0, "y": 0.0, "k": 0.0}}));
     run(&mut s, "paint.setStroke", json!({"ids": [base_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [base_id], "opacity": 90}));
-    
+
     // Create a spot-filled rectangle with multiply blend overlapping the base.
     let spot_id = run(&mut s, "shape.rectangle", json!({"x": 40.0, "y": 40.0, "width": 80.0, "height": 80.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [spot_id], "swatch": "Silver"}));
     run(&mut s, "paint.setStroke", json!({"ids": [spot_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [spot_id], "blendMode": "multiply", "opacity": 80}));
-    
+
     run(&mut s, "select.all", json!({}));
-    
+
     // Use flatten_document directly with proper no_transparency option.
     let doc = &s.doc().unwrap().doc;
     let mut options = crate::cmd::flatten::FlattenOptions::preset("low").unwrap();
@@ -925,7 +963,7 @@ fn spot_multiply_blend_creates_spot_image() {
     options.clip_complex_regions = true;
     options.balance = 0.0;
     let flat = crate::cmd::flatten::flatten_document(doc, &options).unwrap().unwrap();
-    
+
     // Count total images and colorized images in the output.
     let mut total_images = 0;
     let mut colorized_images = 0;
@@ -947,33 +985,41 @@ fn two_spots_overlapping_with_opacity_create_separate_images() {
     let _settings = settings_lock();
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
-    
+
     // Add two spot swatches using swatch.new.
-    s.execute("swatch.new", &json!({
-        "name": "PantoneRed",
-        "spot": true,
-        "color": {"c": 0.0, "m": 1.0, "y": 1.0, "k": 0.0}
-    })).unwrap();
-    s.execute("swatch.new", &json!({
-        "name": "PantoneBlue",
-        "spot": true,
-        "color": {"c": 1.0, "m": 0.5, "y": 0.0, "k": 0.0}
-    })).unwrap();
-    
+    s.execute(
+        "swatch.new",
+        &json!({
+            "name": "PantoneRed",
+            "spot": true,
+            "color": {"c": 0.0, "m": 1.0, "y": 1.0, "k": 0.0}
+        }),
+    )
+    .unwrap();
+    s.execute(
+        "swatch.new",
+        &json!({
+            "name": "PantoneBlue",
+            "spot": true,
+            "color": {"c": 1.0, "m": 0.5, "y": 0.0, "k": 0.0}
+        }),
+    )
+    .unwrap();
+
     // Create two overlapping spot rectangles with opacity.
     let red_id = run(&mut s, "shape.rectangle", json!({"x": 20.0, "y": 20.0, "width": 80.0, "height": 80.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [red_id], "swatch": "PantoneRed"}));
     run(&mut s, "paint.setStroke", json!({"ids": [red_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [red_id], "opacity": 70}));
-    
+
     let blue_id = run(&mut s, "shape.rectangle", json!({"x": 60.0, "y": 60.0, "width": 80.0, "height": 80.0}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [blue_id], "swatch": "PantoneBlue"}));
     run(&mut s, "paint.setStroke", json!({"ids": [blue_id], "none": true}));
     run(&mut s, "transparency.set", json!({"ids": [blue_id], "opacity": 70}));
-    
+
     run(&mut s, "select.all", json!({}));
     let _before = picture(&s);
-    
+
     // Use flatten_document directly with proper no_transparency option.
     let doc = &s.doc().unwrap().doc;
     let mut options = crate::cmd::flatten::FlattenOptions::preset("low").unwrap();
@@ -981,7 +1027,7 @@ fn two_spots_overlapping_with_opacity_create_separate_images() {
     options.clip_complex_regions = true;
     options.balance = 0.0;
     let flat = crate::cmd::flatten::flatten_document(doc, &options).unwrap().unwrap();
-    
+
     // Count colorized images - should have one for each spot ink used.
     let mut spot_names = std::collections::HashSet::new();
     flat.walk(|c| {

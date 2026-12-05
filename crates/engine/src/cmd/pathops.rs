@@ -8,12 +8,12 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
-use vectorcraft_doc::{AnchorRef, Appearance, Document, Node, NodeId, NodeKind, SegmentRef, TextObject};
+use vectorcraft_doc::{AnchorRef, Appearance, Document, LockedArtboards, Node, NodeId, NodeKind, SegmentRef, TextObject};
 use vectorcraft_geom::{FillRule, PathData, SubPath};
 use vectorcraft_pathops as po;
 use vectorcraft_pathops::{BoolOp, PathfinderOp};
 
-use super::edit::selected_roots;
+use super::edit::{selected_roots, selection_roots};
 use super::expand::{fill_shape, reshaped, seeded};
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, check_switches, checked_ids_or_selection, cmd, has_doc, has_selected_path, has_selection,
@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Unite",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids, warning?: when a selected object is or holds a line or another open path that encloses no area once closed, and so does not change the result's shape (when such a path leaves the result empty, as in Intersect, the error says so)}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Unite)
         ),
@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Minus Front",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids, warning?: when a selected object is or holds a line or another open path that encloses no area once closed, and so does not change the result's shape (when such a path leaves the result empty, as in Intersect, the error says so)}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::MinusFront)
         ),
@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Intersect",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids, warning?: when a selected object is or holds a line or another open path that encloses no area once closed, and so does not change the result's shape (when such a path leaves the result empty, as in Intersect, the error says so)}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Intersect)
         ),
@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Exclude",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids, warning?: when a selected object is or holds a line or another open path that encloses no area once closed, and so does not change the result's shape (when such a path leaves the result empty, as in Intersect, the error says so)}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Exclude)
         ),
@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Divide",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front). When open paths are among them, the command stops with an error and leaves the art unchanged if the paths are too many or too complex to map. This happens when the paths it maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds. → {ids}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Divide)
         ),
@@ -108,7 +108,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Minus Back",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry)} operate on the selected objects (back → front) → {ids, warning?: when a selected object is or holds a line or another open path that encloses no area once closed, and so does not change the result's shape (when such a path leaves the result empty, as in Intersect, the error says so)}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::MinusBack)
         ),
@@ -126,7 +126,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pathfinder Options…",
             ["Window", "Pathfinder"],
             None,
-            "{precision?: pt 0.001..10 (0.01; how closely the Pathfinder operations follow the paths: results are refit to within it and pieces thinner than it are dropped), removeRedundantPoints?: bool (false; the results lose the anchors that don't change their shape), removeUnpainted?: bool (false; Divide and Outline leave out the pieces of objects with no fill)} Pathfinder Options, kept in the preferences and used by every later Shape Mode and Pathfinder operation (not Trap); {} reads them → the options",
+            "{precision?: pt 0.001..10 (0.01; how closely the Pathfinder operations follow the paths: results are refit to within it and pieces thinner than it are dropped; Outline treats crossings closer together than precision / 10000 as one point, or than the tolerance for the art's size when that is larger), removeRedundantPoints?: bool (false; the results lose the anchors that don't change their shape), removeUnpainted?: bool (false; Divide and Outline leave out the pieces of objects with no fill)} Pathfinder Options, kept in the preferences and used by every later Shape Mode and Pathfinder operation (not Trap); {} reads them → the options",
             always,
             pathfinder_options
         ),
@@ -190,7 +190,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clean Up…",
             ["Object", "Path"],
             None,
-            "{strayPoints?: true, unpaintedObjects?: true, emptyTextPaths?: true} → {removed}",
+            "{strayPoints?: true, unpaintedObjects?: true, emptyTextPaths?: true, hairlineSlivers?: false (closed paths and compound paths outside template layers with a visible fill, no visible stroke and no effect, whose fill no circle `sliverWidth` across fits inside; a compound path counts as one object, and guides, the clipping paths of groups and layers, objects at 0% opacity and their members, and the members of live and generated art stay), sliverWidth?: pt 0.001..3 (0.03 mm, VectorCraft's own default)} remove them from the visible, unlocked objects (not those on a locked artboard), as one undo step, except the clipping paths of groups and layers and what a group or compound path used as one holds → {removed, warning?: how many shapes hairlineSlivers could not measure (too complex, or past the run's limit of work) and left as they are}",
             has_doc,
             clean_up
         ),
@@ -199,14 +199,11 @@ pub fn specs() -> Vec<CommandSpec> {
 
 // ---------- helpers ----------
 
-/// Number param that also accepts strings like `"10 pt"`.
+/// Number param that also accepts a string when all of it is a number (`"10"`, not `"10abc"`).
 pub(crate) fn num_param(p: &Value, key: &str) -> Option<f64> {
     match p.get(key)? {
         Value::Number(n) => n.as_f64(),
-        Value::String(s) => {
-            let t: String = s.trim().chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')).collect();
-            t.parse().ok()
-        }
+        Value::String(s) => whole_number(s),
         _ => None,
     }
     .filter(|v: &f64| v.is_finite())
@@ -283,6 +280,37 @@ impl Style {
         let blend = if n.blend == BlendMode::Normal { self.blend } else { n.blend };
         Style { opacity: self.opacity * n.opacity, blend, ..self }
     }
+}
+
+/// The Shape Mode commands' warning, which the status bar shows, when a selected object is or holds
+/// a line or another open path that encloses no area once closed, and so does not change the result's
+/// shape (the result still takes its paint from the frontmost object, as without the warning).
+pub const SHAPE_MODE_OPEN_PATH_NO_AREA: &str = "a line or other open path that encloses no area does not change the result's shape; to include it, apply Object › Path › Outline Stroke to it first";
+
+/// `path` has an open subpath that encloses no area once closed (a straight line, or an evenodd
+/// contour traced twice), by the area its fill rule gives, so a self-crossing path whose signed
+/// area is zero (a bow tie) still counts as enclosing area, as Divide measures it.
+fn has_open_subpath_without_area(path: &PathData, rule: FillRule) -> bool {
+    path.subpaths.iter().filter(|sp| !sp.closed).any(|sp| {
+        // A point or a straight two-anchor line needs no area measurement.
+        if sp.anchors.len() < 2 || (sp.anchors.len() == 2 && sp.anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p)) {
+            return true;
+        }
+        let mut closed = sp.clone();
+        closed.closed = true;
+        // The signed-area test alone only holds for nonzero: evenodd can fill nothing where the
+        // signed area is not zero (a contour traced twice).
+        !(rule == FillRule::NonZero && po::encloses_area(sp)) && po::area(&PathData::single(closed), rule) <= 0.0
+    })
+}
+
+/// The area `path` fills with its open subpaths closed, as the Shape Modes fill it.
+fn closed_area(path: &PathData, rule: FillRule) -> f64 {
+    let mut closed = path.clone();
+    for sp in &mut closed.subpaths {
+        sp.closed = true;
+    }
+    po::area(&closed, rule)
 }
 
 /// All subpaths of a path or compound path node, in document coordinates, with its fill rule.
@@ -582,8 +610,8 @@ impl Default for PathfinderOptions {
     }
 }
 
-/// The range of Pathfinder Options › Precision (pt).
-pub const PATHFINDER_PRECISION_RANGE: std::ops::RangeInclusive<f64> = 0.001..=10.0;
+/// The range of Pathfinder Options › Precision (pt), which a Pathfinder effect's `precision` shares.
+pub const PATHFINDER_PRECISION_RANGE: std::ops::RangeInclusive<f64> = vectorcraft_render::effects::PATHFINDER_EFFECT_PRECISION;
 
 impl PathfinderOptions {
     /// These options with those `p` names (`precision` in pt or a string with a unit), or why `p`
@@ -654,14 +682,21 @@ fn pf_label(op: PathfinderOp) -> &'static str {
     }
 }
 
-/// The Pathfinder Options an operation uses: those `p` gives, else the preferences'. They join the
-/// command's journal entry, so replaying it gives the same result whatever the preferences are then.
-fn pf_options(s: &mut Session, p: &Value, id: &str) -> Result<PathfinderOptions> {
+/// The Pathfinder Options in the preferences, as the panel's operations and a new Pathfinder effect
+/// take them.
+pub(crate) fn current_pf_options(s: &Session) -> PathfinderOptions {
     let mut stored = s.prefs.pathfinder;
     if !PATHFINDER_PRECISION_RANGE.contains(&stored.precision) {
         // A preferences file edited by hand: the default, rather than refitting everything away.
         stored.precision = po::DEFAULT_PRECISION;
     }
+    stored
+}
+
+/// The Pathfinder Options an operation uses: those `p` gives, else the preferences'. They join the
+/// command's journal entry, so replaying it gives the same result whatever the preferences are then.
+fn pf_options(s: &mut Session, p: &Value, id: &str) -> Result<PathfinderOptions> {
+    let stored = current_pf_options(s);
     let keys = ["precision", "removeRedundantPoints", "removeUnpainted"];
     let given: serde_json::Map<String, Value> =
         p.as_object().into_iter().flatten().filter(|(k, _)| keys.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -685,8 +720,9 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     let keeps_hidden = matches!(op, PathfinderOp::Intersect | PathfinderOp::MinusFront | PathfinderOp::MinusBack | PathfinderOp::Crop);
     let label = pf_label(op);
     let options = pf_options(s, p, &format!("object.pathfinder.{}", pf_id(op)))?;
-    let ids = s.edit(label, |d, sel| {
+    let (ids, no_area) = s.edit(label, |d, sel| {
         // Build the stack (back → front); names are separate from paint/style identity.
+        let mut no_area = false;
         let mut styles: Vec<Style> = vec![];
         let mut shapes: Vec<po::Shape> = vec![];
         let mut names: Vec<Option<String>> = vec![];
@@ -759,6 +795,7 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                     continue;
                 };
                 let top = *top;
+                no_area = no_area || parts.iter().any(|(_, p, r)| has_open_subpath_without_area(p, *r));
                 let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(_, p, r)| (p, *r)).collect();
                 push(
                     po::try_unite_all_with(&refs, options.precision).map_err(|e| EngineError::Other(e.to_string()))?,
@@ -771,6 +808,7 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             } else {
                 for (l, clip) in &lv {
                     if let Some((p, r)) = node_path(l) {
+                        no_area = no_area || (shape_mode && has_open_subpath_without_area(&p, r));
                         push(p, r, style_of(l), n.name.clone().or_else(|| l.name.clone()), clip.as_deref(), clip.is_some())?;
                     }
                 }
@@ -785,7 +823,8 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         if shapes.iter().any(|s| s.path.subpaths.iter().any(|sp| sp.anchors.iter().any(|a| !(a.p.x.is_finite() && a.p.y.is_finite())))) {
             return Err(EngineError::Other("paths contain invalid coordinates".into()));
         }
-        let mut results = po::pathfinder_with(op, &shapes, options.precision);
+        let mut results = po::try_pathfinder_with(op, &shapes, options.precision)
+            .map_err(|e| EngineError::Other(format!("{label}: {e} to cut with the open paths; select fewer paths")))?;
         if options.remove_unpainted && matches!(op, PathfinderOp::Divide | PathfinderOp::Outline) {
             // Pathfinder Options › Divide and Outline Will Remove Unpainted Artwork: the pieces
             // of objects with no fill (or only hidden ones) go.
@@ -798,6 +837,21 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             }
         }
         if results.iter().all(|r| r.path.is_empty()) {
+            // The lines left the result empty when the other shapes give a result without them, or
+            // when nothing else is selected. A closed shape without area stays among the others.
+            let lines_emptied = no_area && {
+                let kept: Vec<po::Shape> = shapes
+                    .iter()
+                    .filter(|s| closed_area(&s.path, s.rule) > 0.0 || !has_open_subpath_without_area(&s.path, s.rule))
+                    .cloned()
+                    .collect();
+                kept.is_empty() || po::pathfinder_with(op, &kept, options.precision).iter().any(|r| !r.path.is_empty())
+            };
+            if lines_emptied {
+                return Err(EngineError::Other(format!(
+                    "{label} produced an empty result: a line or other open path encloses no area; to include it, apply Object › Path › Outline Stroke to it first"
+                )));
+            }
             return Err(EngineError::Other(format!("{label} produced an empty result")));
         }
         let new_node = if shape_mode {
@@ -833,9 +887,13 @@ fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         };
         let nid = d.wrap(&roots, |_| new_node)?;
         sel.set([nid]);
-        Ok(vec![nid])
+        Ok((vec![nid], no_area))
     })?;
-    Ok(ids_json(&ids))
+    let mut out = ids_json(&ids);
+    if no_area {
+        out["warning"] = json!(SHAPE_MODE_OPEN_PATH_NO_AREA);
+    }
+    Ok(out)
 }
 
 // ---------- Trap ----------
@@ -1088,6 +1146,59 @@ pub(crate) fn ordered_map<T: Sync, R: Send>(
 /// Can Outline Stroke turn `st` into filled art?
 pub(crate) fn outlinable(st: &StrokeLayer) -> bool {
     st.visible && !st.paint.is_none() && st.width > 0.0
+}
+
+/// Whether any segment can paint a butt-capped stroke. Check only used control points:
+/// coincident endpoints can still describe a curve, but unused open-end handles cannot.
+fn may_paint_butt_stroke(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { path, .. } => path.subpaths.iter().any(|sp| {
+            (0..sp.segment_count()).any(|i| {
+                let c = sp.segment(i);
+                c.p0 != c.p3 || c.p0 != c.p1 || c.p0 != c.p2
+            })
+        }),
+        NodeKind::Compound { children, .. } => children.iter().any(|c| may_paint_butt_stroke(c)),
+        _ => false,
+    }
+}
+
+/// Does Outline Stroke have a stroke to turn into art under `n`, outside the dimension subtrees
+/// the command will keep? Guides, clipping paths and type are not outlined.
+fn has_outlinable_stroke(n: &Node, kept: &[NodeId]) -> bool {
+    if kept.contains(&n.id) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let geometry = std::cell::LazyCell::new(|| may_paint_butt_stroke(n));
+            n.appearance.items.iter().any(|i| {
+                let AppearanceItem::Stroke(st) = i else { return false };
+                // Brushes, arrowheads, profiles and geometry effects can make a point paint.
+                outlinable(st)
+                    && (st.cap != vectorcraft_doc::LineCap::Butt
+                        || st.brush.is_some()
+                        || st.start_arrow.is_some()
+                        || st.end_arrow.is_some()
+                        || st.profile.is_some()
+                        || vectorcraft_render::effects::has_geometry(&n.appearance.effects)
+                        || vectorcraft_render::effects::has_geometry(&st.effects)
+                        || *geometry)
+            })
+        }
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| has_outlinable_stroke(c, kept)),
+        _ => false,
+    }
+}
+
+/// Does `object.path.outlineStroke` have a stroke to outline in `st`'s selection? It acts on the
+/// selection's roots (a compound path's member stands for its compound, which holds the
+/// appearance), excluding the linked dimensions that the command lifts while outlining their art.
+pub fn can_outline_stroke(st: &crate::DocState) -> bool {
+    let roots = selection_roots(st);
+    let kept = super::dimension::with_their_art(&st.doc, &roots);
+    roots.into_iter().filter_map(|id| st.doc.node(id)).any(|n| has_outlinable_stroke(n, &kept))
 }
 
 /// `n` with `opacity` and `blend` applied: set on it when it has none of its own, else on a
@@ -1452,6 +1563,12 @@ pub fn auto_simplify_level(s: &Session) -> Result<f64> {
 fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.path.simplify";
     let (auto, given_level, given_tolerance) = (switch_or(p, "auto", false, C)?, number_given(p, "level", C)?, length_given(p, "tolerance", C)?);
+    if given_tolerance.is_some_and(|t| t < 0.0) {
+        return Err(bad(C, "`tolerance` must be 0 or more"));
+    }
+    if given_level.is_some_and(|l| !(0.0..=100.0).contains(&l)) {
+        return Err(bad(C, "`level` must be from 0 to 100"));
+    }
     let corner_angle = number_given(p, "cornerAngle", C)?.unwrap_or(30.0).clamp(0.0, 180.0);
     let (straight_lines, whole) = (switch_or(p, "straightLines", false, C)?, switch_or(p, "wholePaths", false, C)?);
     // With auto, the slider's level is Auto-Simplify's for the selection's size; otherwise it is the level given.
@@ -1605,19 +1722,164 @@ fn is_painted(a: &Appearance) -> bool {
     })
 }
 
+/// Hairline Slivers' width by default, in points: 0.03 mm, VectorCraft's own value.
+pub const HAIRLINE_SLIVER_WIDTH: f64 = 0.03 * 72.0 / 25.4;
+/// The widths Hairline Slivers takes, in points.
+pub const HAIRLINE_SLIVER_WIDTH_RANGE: std::ops::RangeInclusive<f64> = 0.001..=3.0;
+
+/// The Hairline Slivers width `p` gives as `key` (by default [`HAIRLINE_SLIVER_WIDTH`]; a string
+/// with a unit reads too): an error when it is not a distance in [`HAIRLINE_SLIVER_WIDTH_RANGE`].
+pub(crate) fn sliver_width(p: &Value, key: &str, cmd: &str) -> Result<f64> {
+    let w = length_given(p, key, cmd)?.unwrap_or(HAIRLINE_SLIVER_WIDTH);
+    if !HAIRLINE_SLIVER_WIDTH_RANGE.contains(&w) {
+        let (lo, hi) = (HAIRLINE_SLIVER_WIDTH_RANGE.start(), HAIRLINE_SLIVER_WIDTH_RANGE.end());
+        return Err(bad(cmd, format!("`{key}` must be from {lo} to {hi} pt")));
+    }
+    Ok(w)
+}
+
+/// Hairline Slivers: is `n` a path or compound path (not a guide or clipping path) whose subpaths
+/// are all closed, with a visible fill, no visible stroke and no effect (on the object or on a fill or stroke),
+/// whose fill no circle `width` across fits inside? A compound path is measured as one fill.
+/// `None` when the fill can't be measured with what is left of `budget` ([`po::thinner_than_within`]).
+/// A hidden member of a compound path is measured too, since the compound path paints it.
+fn is_hairline_sliver(n: &Node, width: f64, budget: &mut po::ThicknessBudget) -> Option<bool> {
+    // A shape with no fill that paints is left to Unpainted Objects.
+    if !n.appearance.has_drawn_fill() || draws_beyond_its_fill(&n.appearance) {
+        return Some(false);
+    }
+    let (subpaths, rule): (Vec<&SubPath>, FillRule) = match &n.kind {
+        NodeKind::Path { path, rule, guide: false, clipping: false, .. } => (path.subpaths.iter().collect(), *rule),
+        NodeKind::Compound { children, rule } => {
+            let mut all = vec![];
+            for c in children {
+                let NodeKind::Path { path, guide: false, .. } = &c.kind else { return Some(false) };
+                all.extend(path.subpaths.iter());
+            }
+            (all, *rule)
+        }
+        _ => return Some(false),
+    };
+    // Paths of one anchor are stray points, and open paths are lines.
+    if subpaths.is_empty() || subpaths.iter().any(|sp| !sp.closed || sp.anchors.len() < 2) {
+        return Some(false);
+    }
+    po::thinner_than_within(&PathData::new(subpaths.into_iter().cloned().collect()), rule, width, budget)
+}
+
+/// Does `a` paint anything beyond the fill of the geometry it is on: a stroke that draws, or an
+/// effect on the object or on one of its fills and strokes?
+fn draws_beyond_its_fill(a: &Appearance) -> bool {
+    a.has_drawn_stroke() || !a.effects.is_empty() || a.items.iter().any(|i| !i.effects().is_empty())
+}
+
+/// A group that stands for live or generated art (Live Paint, a graph, a dimension, a flare, a
+/// tracing result, objects on a path, a compound shape, type's glyph outlines, the pieces a clipping
+/// path paints and the like), as Artwork Cleanup's checks find most of them: Hairline Slivers
+/// leaves its members alone.
+fn holds_generated_art(n: &Node) -> bool {
+    let e = n.extras();
+    vectorcraft_tools::builder::is_live_paint(n)
+        || e.type_outlines
+        || e.clip_pieces
+        || e.graph.is_some()
+        || e.shaper.is_some()
+        || e.dimension.is_some()
+        || e.flare.is_some()
+        || e.trace.is_some()
+        || e.objects_on_path.is_some()
+        || e.live_paint_gaps.is_some()
+        || e.compound_shape
+}
+
+/// The objects Hairline Slivers finds in `d` for `width`.
+pub(crate) struct Slivers {
+    pub ids: Vec<NodeId>,
+    /// Closed paths and compound paths whose fill couldn't be measured, which are left as they are.
+    pub unmeasured: Vec<NodeId>,
+}
+
+/// The status-bar warning for `count` shapes Hairline Slivers couldn't measure, when there are any.
+pub(crate) fn unmeasured_warning(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "Hairline Slivers: {count} shapes could not be measured (too complex, or past the limit of work for one run) and were left as they are"
+        )
+    })
+}
+
+/// The hairline slivers ([`is_hairline_sliver`]) among the visible, unlocked objects of `d` (not
+/// those on a locked artboard or in a template layer) for which `within` holds, in the layers and
+/// groups of the whole document. A compound path counts as one object. The clipping paths of groups
+/// and layers (and all of a clipping group used as one), the members of live and generated art,
+/// objects at 0 % opacity and everything in a group or layer at 0 %, and the members of groups and
+/// layers whose own stroke or effect paints them are left out.
+pub(crate) fn hairline_slivers(d: &Document, width: f64, within: &dyn Fn(NodeId) -> bool) -> Slivers {
+    struct Walk<'a> {
+        width: f64,
+        locks: LockedArtboards<'a>,
+        within: &'a dyn Fn(NodeId) -> bool,
+        // One budget for the whole document, so that thousands of shapes that need a search take
+        // a bounded time; the shapes after it runs out count as unmeasured.
+        budget: po::ThicknessBudget,
+        out: Vec<(NodeId, Option<bool>)>,
+    }
+    fn visit(n: &Node, clip_path: bool, w: &mut Walk<'_>) {
+        // An object at 0 % opacity, or anything in a group or layer at 0 %, paints nothing.
+        if !n.visible || n.locked || n.is_template() || clip_path || n.opacity <= 0.0 {
+            return;
+        }
+        match &n.kind {
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+                if holds_generated_art(n) || draws_beyond_its_fill(&n.appearance) {
+                    return;
+                }
+                let clips = n.clips();
+                for (i, c) in children.iter().enumerate() {
+                    visit(c, clips && i == 0, w);
+                }
+            }
+            // Art on a locked artboard, or outside `within`, is left out before it is measured.
+            NodeKind::Path { .. } | NodeKind::Compound { .. } if !w.locks.holds_id(n.id) && (w.within)(n.id) => {
+                match is_hairline_sliver(n, w.width, &mut w.budget) {
+                    Some(false) => {}
+                    found => w.out.push((n.id, found)),
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut w = Walk { width, locks: d.locked_artboards(), within, budget: po::ThicknessBudget::document(), out: vec![] };
+    for l in &d.layers {
+        visit(l, false, &mut w);
+    }
+    let mut found = w.out;
+    let editable = d.editable();
+    found.retain(|(id, _)| editable(*id));
+    let (sure, unsure): (Vec<_>, Vec<_>) = found.into_iter().partition(|(_, f)| f.is_some());
+    Slivers { ids: sure.into_iter().map(|(id, _)| id).collect(), unmeasured: unsure.into_iter().map(|(id, _)| id).collect() }
+}
+
 fn clean_up(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.path.cleanUp";
     let stray = switch_or(p, "strayPoints", true, C)?;
     let unpainted = switch_or(p, "unpaintedObjects", true, C)?;
     let empty_text = switch_or(p, "emptyTextPaths", true, C)?;
-    let found = {
+    let slivers = switch_or(p, "hairlineSlivers", false, C)?;
+    let width = sliver_width(p, "sliverWidth", C)?;
+    let (found, warning) = {
         let d = &s.doc()?.doc;
         let mut v = vec![];
         fn visit(n: &Node, parent_compound: bool, parent_clip: bool, first: bool, v: &mut Vec<NodeId>, opts: (bool, bool, bool)) {
             let (stray, unpainted, empty_text) = opts;
+            // The clipping path of a group or layer stays as it is, whatever kind of object it is,
+            // and so does everything a group or compound path used as one holds.
+            if parent_clip && first {
+                return;
+            }
             match &n.kind {
                 NodeKind::Path { path, clipping, guide, .. } => {
-                    if *guide || *clipping || (parent_clip && first) {
+                    if *guide || *clipping {
                         return;
                     }
                     if (stray && path.anchor_count() <= 1) || (unpainted && !parent_compound && !is_painted(&n.appearance)) {
@@ -1625,7 +1887,7 @@ fn clean_up(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
                 NodeKind::Compound { children, .. } => {
-                    if unpainted && !(parent_clip && first) && !is_painted(&n.appearance) {
+                    if unpainted && !is_painted(&n.appearance) {
                         v.push(n.id);
                         return;
                     }
@@ -1634,14 +1896,10 @@ fn clean_up(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
                 NodeKind::Text(t) if empty_text && t.plain_text().trim().is_empty() => v.push(n.id),
-                NodeKind::Layer { children, .. } => {
-                    for c in children {
-                        visit(c, false, false, false, v, opts);
-                    }
-                }
-                NodeKind::Group { children, clip } => {
+                NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+                    let clips = n.clips();
                     for (i, c) in children.iter().enumerate() {
-                        visit(c, false, *clip, i == 0, v, opts);
+                        visit(c, false, clips, i == 0, v, opts);
                     }
                 }
                 _ => {}
@@ -1652,10 +1910,22 @@ fn clean_up(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let editable = d.editable();
         v.retain(|id| editable(*id));
-        v
+        let mut warning = None;
+        if slivers {
+            let found = hairline_slivers(d, width, &|_| true);
+            let listed: BTreeSet<NodeId> = v.iter().copied().collect();
+            // A shape another option removes isn't left as it is.
+            warning = unmeasured_warning(found.unmeasured.iter().filter(|id| !listed.contains(id)).count());
+            v.extend(found.ids.into_iter().filter(|id| !listed.contains(id)));
+        }
+        (v, warning)
+    };
+    let reply = |removed: usize| match &warning {
+        Some(w) => json!({ "removed": removed, "warning": w }),
+        None => json!({ "removed": removed }),
     };
     if found.is_empty() {
-        return Ok(json!({ "removed": 0 }));
+        return Ok(reply(0));
     }
     s.edit("Clean Up", |d, _| {
         let mut gone = Beside::replacing(d, &found);
@@ -1666,7 +1936,7 @@ fn clean_up(s: &mut Session, p: &Value) -> Result<Value> {
         }
         gone.finish(d)
     })?;
-    Ok(json!({ "removed": found.len() }))
+    Ok(reply(found.len()))
 }
 
 // ---------- Divide Objects Below ----------
