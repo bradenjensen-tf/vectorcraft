@@ -2284,3 +2284,96 @@ fn pdf_outlining_does_not_wrap_layer_transparency_into_groups() {
     assert_eq!(l.opacity, 0.6);
     assert!(!matches!(l.children().unwrap()[0].kind, vectorcraft_doc::NodeKind::Group { .. }));
 }
+
+/// The spot inks `doc` prints at `p`: the swatch names of the visible paths filling `p` and of the
+/// colorized images (spot tint images) whose pixels have ink there.
+fn spot_inks_at(doc: &vectorcraft_doc::Document, p: craft_geom::Point) -> std::collections::BTreeSet<String> {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::NodeKind;
+    fn visit(doc: &vectorcraft_doc::Document, n: &vectorcraft_doc::Node, p: craft_geom::Point, out: &mut std::collections::BTreeSet<String>) {
+        if !n.visible {
+            return;
+        }
+        match &n.kind {
+            NodeKind::Path { path, clipping: false, .. } => {
+                let dot = craft_geom::shapes::rectangle(craft_geom::Rect::new(p.x - 0.1, p.y - 0.1, p.x + 0.1, p.y + 0.1));
+                let hit = craft_pathops::boolean(
+                    path,
+                    craft_geom::FillRule::NonZero,
+                    &dot,
+                    craft_geom::FillRule::NonZero,
+                    craft_pathops::BoolOp::Intersect,
+                );
+                if craft_pathops::area(&hit, craft_geom::FillRule::NonZero) > 1e-4 {
+                    for item in &n.appearance.items {
+                        if let vectorcraft_doc::appearance::AppearanceItem::Fill(f) = item
+                            && let Paint::Solid { swatch: Some(name), .. } = &f.paint
+                        {
+                            out.insert(name.clone());
+                        }
+                    }
+                }
+            }
+            NodeKind::Image(im) => {
+                if let Some(Paint::Solid { swatch: Some(name), .. }) = n.extras().colorize.as_deref() {
+                    let q = im.xf.inverse() * p;
+                    if q.x >= 0.0 && q.y >= 0.0 && q.x < im.width as f64 && q.y < im.height as f64 {
+                        let coverage =
+                            doc.images.get(&im.key).and_then(|b| b.coverage()).map(|(w, _, c)| c[q.y as usize * w as usize + q.x as usize]);
+                        if coverage.is_some_and(|c| c > 0) {
+                            out.insert(name.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        for c in n.children().into_iter().flatten() {
+            visit(doc, c, p, out);
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for l in &doc.layers {
+        visit(doc, l, p, &mut out);
+    }
+    out
+}
+
+/// DWS-RS Check stack: spot A (a rectangle, no overprint), spot B (a glyph-sized shape inside it,
+/// overprint) and spot C (a rectangle over A, overprint), flattened with a see-through sibling
+/// over part of them. Overprint lets the spots beneath print, and the see-through art over them
+/// knocks none of them out: where all three meet, the PDF/X-1a file inks A, B and C.
+#[test]
+fn pdfx_1a_overprinted_spots_over_a_knockout_spot_all_print_in_the_overlap() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+    for (name, c, m, y) in [("Check_Yes", 1.0, 0.0, 0.0), ("Check_Text", 0.0, 1.0, 0.0), ("Check_No", 0.0, 0.0, 1.0)] {
+        run(&mut s, "swatch.new", json!({"name": name, "spot": true, "color": {"c": c, "m": m, "y": y, "k": 0.0}}));
+    }
+    let shape = |s: &mut Session, [x, y, w, h]: [f64; 4], swatch: &str, overprint: bool| {
+        let id = run(s, "shape.rectangle", json!({"x": x, "y": y, "width": w, "height": h}))["id"].as_u64().unwrap();
+        run(s, "paint.setFill", json!({"ids": [id], "swatch": swatch}));
+        run(s, "paint.setStroke", json!({"ids": [id], "none": true}));
+        if overprint {
+            run(s, "attributes.set", json!({"ids": [id], "overprintFill": true}));
+        }
+        id
+    };
+    shape(&mut s, [50.0, 50.0, 100.0, 100.0], "Check_Yes", false);
+    shape(&mut s, [80.0, 80.0, 20.0, 20.0], "Check_Text", true);
+    shape(&mut s, [50.0, 50.0, 100.0, 100.0], "Check_No", true);
+    // A see-through sibling over the glyph's corner and past the rectangles: the stack is flattened.
+    let over = run(&mut s, "shape.rectangle", json!({"x": 95.0, "y": 95.0, "width": 75.0, "height": 75.0}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"ids": [over], "color": {"c": 0.0, "m": 0.0, "y": 0.0, "k": 0.6}}));
+    run(&mut s, "paint.setStroke", json!({"ids": [over], "none": true}));
+    run(&mut s, "transparency.set", json!({"ids": [over], "opacity": 50}));
+
+    let doc = read_back(&mut s, &json!({"standard": "pdfX1a"}));
+    let all: std::collections::BTreeSet<String> = ["Check_No", "Check_Text", "Check_Yes"].map(String::from).into();
+    assert_eq!(spot_inks_at(&doc, craft_geom::Point::new(90.0, 90.0)), all, "the glyph, where all three meet");
+    assert_eq!(spot_inks_at(&doc, craft_geom::Point::new(97.5, 97.5)), all, "the glyph under the see-through art");
+    let rect: std::collections::BTreeSet<String> = ["Check_No", "Check_Yes"].map(String::from).into();
+    assert_eq!(spot_inks_at(&doc, craft_geom::Point::new(60.0, 60.0)), rect, "the rectangles, away from the glyph");
+    assert_eq!(spot_inks_at(&doc, craft_geom::Point::new(120.0, 120.0)), rect, "the rectangles under the see-through art");
+}

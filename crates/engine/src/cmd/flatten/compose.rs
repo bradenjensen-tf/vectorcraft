@@ -448,8 +448,11 @@ pub(super) struct Composer<'a> {
     pub(super) sources: &'a [usize],
     /// The last solid or sampled gradient fill composited.
     pub(super) top: Option<&'a Fill>,
-    /// All fills composited in order (for overprint stack preservation).
-    pub(super) fill_stack: Vec<&'a Fill>,
+    /// All fills composited in order (for overprint stack preservation), each with whether an
+    /// element around it is see-through (its opacity or blend mode).
+    pub(super) fill_stack: Vec<(&'a Fill, bool)>,
+    /// How many see-through elements around the element being drawn.
+    through: u32,
     /// Which of the fills' [`Fill::planes`] composites.
     pub(super) plane: usize,
     /// The place along its stops (0..1) at which a gradient fill composites.
@@ -461,7 +464,7 @@ pub(super) struct Composer<'a> {
 impl<'a> Composer<'a> {
     /// A composer of the region `sources` cover, at no place along a gradient.
     pub(super) fn new(sources: &'a [usize]) -> Self {
-        Composer { sources, top: None, fill_stack: vec![], plane: 0, along: None, unsampled: false }
+        Composer { sources, top: None, fill_stack: vec![], through: 0, plane: 0, along: None, unsampled: false }
     }
 
     /// The color fill `f` composites (in [`Self::plane`]) and its opacity.
@@ -497,6 +500,16 @@ impl<'a> Composer<'a> {
         if opacity >= 1.0 && e.blend == BlendMode::Normal && !e.isolate && !ko {
             return self.content(e, b, ko, None, nested);
         }
+        let through = opacity < 1.0 || e.blend != BlendMode::Normal;
+        self.through += u32::from(through);
+        let px = self.draw_apart(e, b, ko, opacity, nested);
+        self.through -= u32::from(through);
+        px
+    }
+
+    /// [`Self::draw`] for `e` drawn as a group of its own (`opacity`, blend mode, isolation or
+    /// knockout `ko`).
+    fn draw_apart(&mut self, e: &'a Elem, b: Px, ko: bool, opacity: f32, nested: bool) -> Px {
         if e.blends && !e.isolate && !nested {
             // Drawn over a copy of the backdrop, so blending inside reaches it.
             let c = self.content(e, b, ko, Some(b), false);
@@ -522,7 +535,7 @@ impl<'a> Composer<'a> {
         match &e.body {
             Body::Fills { shape, fills } if self.inside(*shape) => fills.iter().fold(b, |acc, f| {
                 self.top = Some(f);
-                self.fill_stack.push(f);
+                self.fill_stack.push((f, self.through > 0));
                 let ([r, g, b], a) = self.color(f);
                 composite(f.blend, acc, [r, g, b, a])
             }),

@@ -1261,34 +1261,49 @@ fn region_fill(elems: &[Elem], sources: &[usize], o: &FlattenOptions, cmyk: bool
     original_or_process(c.top, color, px, k, o)
 }
 
-/// With Preserve Overprints, the fills of an overprint stack (`stack`, as composited, bottom to
-/// top, every fill opaque and Normal) whose spot fills (Registration too) each get a region of
-/// their own, so each spot keeps its separation plate: the process base under them (the topmost
-/// fill that doesn't overprint, unless it is a spot itself), then the spot fills from the base up,
-/// each with its overprint. `None` when none of those is a spot fill.
-fn spot_stack(stack: &[&Fill], o: &FlattenOptions, cmyk: bool) -> Option<Vec<RegionFill>> {
+/// With Preserve Overprints, the regions of a stack of fills (`stack`, as composited, bottom to
+/// top, each with whether an element around it is see-through) that keep its spot inks (and
+/// Registration) on plates of their own, plate by plate: an opaque Normal fill that doesn't
+/// overprint knocks out every ink below it, and one that overprints adds its ink and leaves the
+/// inks below. → the process base (the fill that knocked out the rest, unless it is a spot), then
+/// the spot fills that print, each with its overprint; `None` when no spot prints.
+///
+/// For files without transparency (`o.no_transparency`), where spots print as separations, a
+/// see-through fill (its own opacity or blend mode, or an element's around it) knocks out
+/// nothing: a spot under it still prints, and a spot fill drawn see-through adds its ink.
+/// Elsewhere a see-through fill leaves the region its composited colour.
+fn spot_stack(stack: &[(&Fill, bool)], o: &FlattenOptions, cmyk: bool) -> Option<Vec<RegionFill>> {
     if !o.preserve_overprints || stack.is_empty() {
         return None;
     }
+    let separations = o.no_transparency.is_some();
     let is_spot = |f: &Fill| matches!(&f.paint, Paint::Solid { swatch: Some(_), .. }) || f.paint.is_registration();
-    let is_opaque_normal = |f: &Fill| f.opacity >= 1.0 - 1e-4 && f.blend == BlendMode::Normal;
-    // Only a stack of opaque Normal fills: a see-through or blending fill over a spot shows in
-    // the composited colour, which the spot regions alone would leave out.
-    if !stack.iter().all(|f| is_opaque_normal(f)) {
-        return None;
+    let opaque_normal = |f: &Fill| f.opacity >= 1.0 - 1e-4 && f.blend == BlendMode::Normal;
+    let mut plates: Vec<&Fill> = vec![];
+    for &(f, through) in stack {
+        if !opaque_normal(f) || through {
+            if !separations {
+                return None;
+            }
+            if through && opaque_normal(f) && is_spot(f) {
+                plates.push(f);
+            }
+            continue;
+        }
+        if !f.overprint {
+            plates.clear();
+        }
+        plates.push(f);
     }
-    // Fills under the topmost one that doesn't overprint (the base) are hidden by it.
-    let from = stack.iter().rposition(|f| !f.overprint).unwrap_or(0);
-    let base = stack.get(from).copied().filter(|f| !f.overprint);
     let spots: Vec<RegionFill> =
-        stack[from..].iter().filter(|f| is_spot(f)).map(|f| RegionFill { paint: f.paint.clone(), alpha: 1.0, overprint: f.overprint }).collect();
+        plates.iter().filter(|f| is_spot(f)).map(|f| RegionFill { paint: f.paint.clone(), alpha: 1.0, overprint: f.overprint }).collect();
     if spots.is_empty() {
         return None;
     }
     // The base is its own paint, not the composited colour: that holds the spots' contributions,
     // which their own regions would then paint twice.
     let mut regions = vec![];
-    if let Some(base) = base.filter(|f| !is_spot(f)) {
+    if let Some(base) = plates.first().filter(|f| !f.overprint && !is_spot(f)) {
         let [r, g, b] = base.planes[0];
         let color = if cmyk {
             let [c, m, y, k] = planes_cmyk([r, g, b], base.planes[1][0]);
@@ -1349,7 +1364,7 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], path: &PathData, placed: &Placed
         let mut c = Composer::new(sources);
         c.along = Some(t);
         let got = region_color(&mut c, elems, o, cmyk);
-        failed |= c.unsampled || (spot_plates && c.fill_stack.iter().any(|f| carries_spot(&f.paint)));
+        failed |= c.unsampled || (spot_plates && c.fill_stack.iter().any(|(f, _)| carries_spot(&f.paint)));
         painted |= got.painted;
         // Keep overprint only while every sampled color and alpha still equals the top
         // source gradient. Composed colors already include the paint underneath them.
