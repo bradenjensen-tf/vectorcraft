@@ -397,7 +397,7 @@ fn the_bleed_warning_changes_no_geometry_and_no_page_box() {
 }
 
 /// The ink amounts (0..1) `doc` shows at `p` in its images (the topmost image there).
-fn image_inks_at(doc: &vectorcraft_doc::Document, p: vectorcraft_geom::Point) -> Option<[f32; 4]> {
+fn image_inks_at(doc: &vectorcraft_doc::Document, p: craft_geom::Point) -> Option<[f32; 4]> {
     fn visit(n: &vectorcraft_doc::Node, out: &mut Vec<vectorcraft_doc::ImageObject>) {
         if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
             out.push((**im).clone());
@@ -472,7 +472,7 @@ fn pdfx_1a_flattening_keeps_the_inks_behind_an_image_in_a_cmyk_document() {
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let back = vectorcraft_pdf::import(&bytes).unwrap();
     // Behind the image's see-through half: the panel's own inks, K included.
-    let ink = image_inks_at(&back, vectorcraft_geom::Point::new(88.0, 50.0)).expect("a CMYK image behind the see-through pixels");
+    let ink = image_inks_at(&back, craft_geom::Point::new(88.0, 50.0)).expect("a CMYK image behind the see-through pixels");
     assert!(ink.iter().zip(teal).all(|(a, b)| (a - b).abs() <= 1.5 / 255.0), "{ink:?} is not {teal:?}");
 }
 
@@ -485,7 +485,8 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 pub(super) enum Art {
     /// A 240 × 160 image, with see-through pixels or without.
     Image { see_through: bool },
-    /// A rectangle with a gradient fill.
+    /// A rectangle with a conic gradient fill, which the flattener rasterizes where transparency
+    /// reaches it.
     Gradient,
     /// A rectangle with a drop shadow.
     Shadow,
@@ -566,7 +567,7 @@ fn cropped_by(mode: &str, width: f64, art: Art, layer: bool) -> (Session, u64) {
             run(&mut s, "paint.setStroke", json!({"none": true}));
             if matches!(art, Art::Gradient) {
                 let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
-                run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}}));
+                run(&mut s, "paint.setFill", json!({"gradient": {"kind": "conic", "stops": stops}}));
             } else {
                 run(&mut s, "paint.setFill", json!({"color": "#c04020"}));
                 run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "ids": [id]}));
@@ -615,7 +616,7 @@ fn differ(a: &vectorcraft_render::Rendered, b: &vectorcraft_render::Rendered) ->
 /// The width and height of what each of `doc`'s images shows: its frame inside the clipping
 /// paths around it.
 pub(super) fn shown_image_sizes(doc: &vectorcraft_doc::Document) -> Vec<(f64, f64)> {
-    use vectorcraft_geom::Rect;
+    use craft_geom::Rect;
     fn visit(n: &vectorcraft_doc::Node, clip: Option<Rect>, out: &mut Vec<(f64, f64)>) {
         let within = |r: Rect| clip.map_or(r, |c| c.intersect(r));
         if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
@@ -696,10 +697,10 @@ fn flattening_cropped_art_for_pdfx_keeps_the_art_under_its_hidden_part() {
             let doc = s.doc_mut().unwrap();
             let mut d = (*doc.doc).clone();
             let clip = d.node(vectorcraft_doc::NodeId(group)).unwrap().children().unwrap()[0].id;
-            let mut ring = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(50.0, 50.0, 130.0, 110.0));
-            ring.subpaths.extend(vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(70.0, 65.0, 110.0, 95.0)).subpaths);
+            let mut ring = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 50.0, 130.0, 110.0));
+            ring.subpaths.extend(craft_geom::shapes::rectangle(craft_geom::Rect::new(70.0, 65.0, 110.0, 95.0)).subpaths);
             if let vectorcraft_doc::NodeKind::Path { path, rule, .. } = &mut d.node_mut(clip).unwrap().kind {
-                (*path, *rule) = (ring, vectorcraft_geom::FillRule::EvenOdd);
+                (*path, *rule) = (ring, craft_geom::FillRule::EvenOdd);
             }
             doc.doc = d.into();
         }),
@@ -735,6 +736,61 @@ fn flattening_cropped_art_for_pdfx_keeps_the_art_under_its_hidden_part_with_each
     run(&mut s, "transparency.set", json!({"ids": [group], "opacity": 80}));
     check_flat_files(&mut s, &json!({"flattener": {"balance": 0}}), "solid fill, balance 0", &mut wrong);
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A cropped rectangle with a linear gradient, in a clip group at 80%: the files without
+/// transparency print the art the file with transparency prints, the gradient as a gradient with
+/// no image, in a CMYK and an RGB document.
+#[test]
+fn flattening_a_cropped_linear_gradient_for_pdfx_keeps_it_a_gradient() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for mode in ["cmyk", "rgb"] {
+        let (mut s, group) = cropped(mode, 400.0, Art::Gradient);
+        let art = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap().children().unwrap()[1].id.0;
+        let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+        run(&mut s, "paint.setFill", json!({"ids": [art], "gradient": {"kind": "linear", "stops": stops}}));
+        run(&mut s, "transparency.set", json!({"ids": [group], "opacity": 80}));
+        let reference = drawn(&read_back(&mut s, &json!({})));
+        for flat in FLAT_FILES {
+            let p: Value = serde_json::from_str(flat).unwrap();
+            let back = read_back(&mut s, &p);
+            assert_eq!(lost(&reference, &drawn(&back)), 0, "{mode}, {flat}: art went missing");
+            assert!(shown_image_sizes(&back).is_empty(), "{mode}, {flat}: {:?}", shown_image_sizes(&back));
+            let mut gradient_path = false;
+            for layer in &back.layers {
+                layer.walk(&mut |n| {
+                    gradient_path |= matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })
+                        && n.appearance.items.iter().any(|i| i.is_fill() && matches!(i.paint(), vectorcraft_color::Paint::Gradient(_)));
+                });
+            }
+            assert!(gradient_path, "{mode}, {flat}: no gradient-filled path");
+        }
+    }
+}
+
+/// Two overlapping gradients need an image where transparency reaches them; one gradient alone
+/// stays a gradient. Only the former adds the gradient rasterization warning.
+#[test]
+fn pdfx_warns_only_when_flattening_rasterizes_a_gradient() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let warning = crate::cmd::flatten::GRADIENTS_RASTERIZED;
+    for overlapping in [true, false] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+        let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+        if overlapping {
+            run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 60}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}}));
+        }
+        run(&mut s, "shape.rectangle", json!({"x": 40, "y": 30, "width": 60, "height": 60}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}}));
+        run(&mut s, "transparency.set", json!({"opacity": 50}));
+        let (_, warnings) = pdf(&mut s, json!({"standard": "pdfX1a"}));
+        assert!(warnings.iter().any(|w| w.contains("flattened")), "overlapping {overlapping}: {warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w == warning), overlapping, "overlapping {overlapping}: {warnings:?}");
+    }
 }
 
 /// The hidden part of cropped art on one artboard lies over the next artboard: that page keeps
@@ -1867,7 +1923,7 @@ fn pdfx_1a_white_knockout_removes_spot_ink() {
     let doc = &doc_state.doc;
     // Get all art from layers
     let art: Vec<_> = doc.layers.iter().flat_map(|l| l.children().into_iter().flatten()).map(|n| (**n).clone()).collect();
-    let region = vectorcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let region = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
     let scale = 1.0; // 72 ppi for simplicity
 
     let tint = render_spot_tint_test(doc, &art, "TestSpot", region, scale);
@@ -2227,4 +2283,97 @@ fn pdf_outlining_does_not_wrap_layer_transparency_into_groups() {
     let l = &resulting_doc.layers[0];
     assert_eq!(l.opacity, 0.6);
     assert!(!matches!(l.children().unwrap()[0].kind, vectorcraft_doc::NodeKind::Group { .. }));
+}
+
+/// The spot inks `doc` prints at `p`: the swatch names of the visible paths filling `p` and of the
+/// colorized images (spot tint images) whose pixels have ink there.
+fn spot_inks_at(doc: &vectorcraft_doc::Document, p: craft_geom::Point) -> std::collections::BTreeSet<String> {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::NodeKind;
+    fn visit(doc: &vectorcraft_doc::Document, n: &vectorcraft_doc::Node, p: craft_geom::Point, out: &mut std::collections::BTreeSet<String>) {
+        if !n.visible {
+            return;
+        }
+        match &n.kind {
+            NodeKind::Path { path, clipping: false, .. } => {
+                let dot = craft_geom::shapes::rectangle(craft_geom::Rect::new(p.x - 0.1, p.y - 0.1, p.x + 0.1, p.y + 0.1));
+                let hit = craft_pathops::boolean(
+                    path,
+                    craft_geom::FillRule::NonZero,
+                    &dot,
+                    craft_geom::FillRule::NonZero,
+                    craft_pathops::BoolOp::Intersect,
+                );
+                if craft_pathops::area(&hit, craft_geom::FillRule::NonZero) > 1e-4 {
+                    for item in &n.appearance.items {
+                        if let vectorcraft_doc::appearance::AppearanceItem::Fill(f) = item
+                            && let Paint::Solid { swatch: Some(name), .. } = &f.paint
+                        {
+                            out.insert(name.clone());
+                        }
+                    }
+                }
+            }
+            NodeKind::Image(im) => {
+                if let Some(Paint::Solid { swatch: Some(name), .. }) = n.extras().colorize.as_deref() {
+                    let q = im.xf.inverse() * p;
+                    if q.x >= 0.0 && q.y >= 0.0 && q.x < im.width as f64 && q.y < im.height as f64 {
+                        let coverage =
+                            doc.images.get(&im.key).and_then(|b| b.coverage()).map(|(w, _, c)| c[q.y as usize * w as usize + q.x as usize]);
+                        if coverage.is_some_and(|c| c > 0) {
+                            out.insert(name.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        for c in n.children().into_iter().flatten() {
+            visit(doc, c, p, out);
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for l in &doc.layers {
+        visit(doc, l, p, &mut out);
+    }
+    out
+}
+
+/// DWS-RS Check stack: spot A (a rectangle, no overprint), spot B (a glyph-sized shape inside it,
+/// overprint) and spot C (a rectangle over A, overprint), flattened with a see-through sibling
+/// over part of them. Overprint lets the spots beneath print, and the see-through art over them
+/// knocks none of them out: where all three meet, the PDF/X-1a file inks A, B and C.
+#[test]
+fn pdfx_1a_overprinted_spots_over_a_knockout_spot_all_print_in_the_overlap() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+    for (name, c, m, y) in [("Check_Yes", 1.0, 0.0, 0.0), ("Check_Text", 0.0, 1.0, 0.0), ("Check_No", 0.0, 0.0, 1.0)] {
+        run(&mut s, "swatch.new", json!({"name": name, "spot": true, "color": {"c": c, "m": m, "y": y, "k": 0.0}}));
+    }
+    let shape = |s: &mut Session, [x, y, w, h]: [f64; 4], swatch: &str, overprint: bool| {
+        let id = run(s, "shape.rectangle", json!({"x": x, "y": y, "width": w, "height": h}))["id"].as_u64().unwrap();
+        run(s, "paint.setFill", json!({"ids": [id], "swatch": swatch}));
+        run(s, "paint.setStroke", json!({"ids": [id], "none": true}));
+        if overprint {
+            run(s, "attributes.set", json!({"ids": [id], "overprintFill": true}));
+        }
+        id
+    };
+    shape(&mut s, [50.0, 50.0, 100.0, 100.0], "Check_Yes", false);
+    shape(&mut s, [80.0, 80.0, 20.0, 20.0], "Check_Text", true);
+    shape(&mut s, [50.0, 50.0, 100.0, 100.0], "Check_No", true);
+    // A see-through sibling over the glyph's corner and past the rectangles: the stack is flattened.
+    let over = run(&mut s, "shape.rectangle", json!({"x": 95.0, "y": 95.0, "width": 75.0, "height": 75.0}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"ids": [over], "color": {"c": 0.0, "m": 0.0, "y": 0.0, "k": 0.6}}));
+    run(&mut s, "paint.setStroke", json!({"ids": [over], "none": true}));
+    run(&mut s, "transparency.set", json!({"ids": [over], "opacity": 50}));
+
+    let doc = read_back(&mut s, &json!({"standard": "pdfX1a"}));
+    let all: std::collections::BTreeSet<String> = ["Check_No", "Check_Text", "Check_Yes"].map(String::from).into();
+    assert_eq!(spot_inks_at(&doc, craft_geom::Point::new(90.0, 90.0)), all, "the glyph, where all three meet");
+    assert_eq!(spot_inks_at(&doc, craft_geom::Point::new(97.5, 97.5)), all, "the glyph under the see-through art");
+    let rect: std::collections::BTreeSet<String> = ["Check_No", "Check_Yes"].map(String::from).into();
+    assert_eq!(spot_inks_at(&doc, craft_geom::Point::new(60.0, 60.0)), rect, "the rectangles, away from the glyph");
+    assert_eq!(spot_inks_at(&doc, craft_geom::Point::new(120.0, 120.0)), rect, "the rectangles under the see-through art");
 }

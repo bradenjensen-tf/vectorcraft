@@ -4,9 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+use craft_geom::Affine;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Knockout, Node, NodeKind, SymbolExportType};
-use vectorcraft_geom::Affine;
 
 use super::{MAX_NEST, Writer, Xy};
 use crate::import::MAX_SYMBOLS;
@@ -19,6 +19,9 @@ pub(in crate::ai_editing) const SYMBOL_CHANGES: &str =
     "the changes of dynamic symbol instances are kept in dictionary entries of their own, which other apps leave out";
 pub(crate) const DYNAMIC_KEY: &str = "VectorCraftDynamicSymbol";
 pub(crate) const OVERRIDES_KEY: &str = "VectorCraftSymbolOverrides";
+/// Version 1 declares that pattern matrices in this definition use its art coordinates.
+/// Foreign definitions without that declaration retain the reader's conservative fallback.
+pub(crate) const PATTERN_SPACE_KEY: &str = "VectorCraftSymbolPatternSpace";
 const MAX_OVERRIDES_BYTES: usize = 1 << 20;
 
 #[cfg(test)]
@@ -136,8 +139,8 @@ fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omiss
 impl Writer<'_> {
     /// Whether instance `n` of symbol `symbol`, placed by `xf`, is written as an instance: not on the
     /// layers of a large canvas, in a pattern's tile or in art cut to a clipping object, without a
-    /// fill or appearance changes of its own (which stain or change the art it draws; a dynamic
-    /// symbol's instance keeps its changes only when [`changes_kept`] returns their bytes) and without
+    /// fill, generated color or appearance changes of its own (which stain or change the art it draws;
+    /// a dynamic symbol's instance keeps its changes only when [`changes_kept`] returns their bytes) and without
     /// isolation, knockout or knockout shape of its own (which an instance's transparency doesn't
     /// hold), of a symbol without 9-slice guides and without pattern paint in its art (the canvas
     /// keeps an instance's pattern tiles where the document puts them, and a definition's art moves
@@ -149,7 +152,7 @@ impl Writer<'_> {
         let sym = doc.symbols.iter().find(|s| s.name == symbol);
         let dynamic = sym.is_some_and(|s| s.dynamic);
         let overrides = &n.extras().symbol_overrides;
-        let own = vectorcraft_brush::stain(n).is_some() || (!dynamic && !overrides.is_empty());
+        let own = vectorcraft_brush::stain(n).is_some() || n.extras().repeater_color.is_some() || (!dynamic && !overrides.is_empty());
         let group_state = n.isolate || n.knockout != Knockout::Neutral || n.knockout_shape;
         // The matrix as written (to ten decimals) must still keep the art's area.
         let m = Affine::new((self.instance_space * xf).as_coeffs().map(|v| (v * 1e10).round() / 1e10));
@@ -385,6 +388,9 @@ impl Writer<'_> {
         if wrap {
             self.line("u");
             self.node(root);
+            if self.symbols_live && self.wrote_pattern {
+                let _ = writeln!(entries, "%_1 /Int ({PATTERN_SPACE_KEY}) ,");
+            }
             let _ = write!(self.body, "U\n%_/ArtDictionary :\n{entries}%_;\n%_\n9 () XW\n");
         } else {
             // A group always writes its dictionary ([`Self::dictionary`]), which takes the entries.
