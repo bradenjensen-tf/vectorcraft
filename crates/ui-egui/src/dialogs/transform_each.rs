@@ -204,6 +204,8 @@ fn relative(f: &DialogFields) -> bool {
 
 /// Largest scale (%) the fields take (as `object.transformEach` and the Transform effect).
 const MAX_SCALE: f64 = 100_000.0;
+/// The most decimals a percent Scale field shows and keeps (99.8%).
+const SCALE_DECIMALS: usize = 3;
 /// Largest width or height (pt) the Scale fields take with Absolute (as `object.transformEach`).
 const MAX_ABSOLUTE: f64 = 1.0e7;
 /// The Scale sliders' rails: percentages, and points with Absolute (the fields take values past
@@ -334,7 +336,7 @@ fn side(
                 .value()
                 .copied();
             let field = match measure {
-                Measure::Percent => NumberField::new(name.clone(), Bind::given(shown)).unit_kind(UnitKind::Percent),
+                Measure::Percent => NumberField::new(name.clone(), Bind::given(shown)).unit_kind(UnitKind::Percent).max_decimals(SCALE_DECIMALS),
                 Measure::Length(lengths) => NumberField::length(name.clone(), Bind::given(shown), lengths),
             };
             let typed = field.range(-limit..=limit).id_salt("field").show(ui).edit.events.landed().cloned().flatten();
@@ -669,8 +671,8 @@ fn shared_side(unit: vectorcraft_doc::Unit, sizes: impl Iterator<Item = f64>) ->
 /// transform the dialog has shown so far.
 fn shared_size(app: &VectorcraftApp, unit: vectorcraft_doc::Unit) -> Shared {
     // The objects the command transforms (a compound path's member stands for its compound), each
-    // measured by its own box, rotated with it, as the Transform panel and the Control bar show it:
-    // a rotated circle's axis-aligned bounds run a hair larger than the circle.
+    // measured by its own box, rotated with it (the Transform panel and the Control bar show the
+    // selection's size on the page instead): a rotated circle's axis-aligned bounds run a hair larger than the circle.
     let measure = |doc: &vectorcraft_doc::Document, ids: &[vectorcraft_doc::NodeId]| -> Vec<(f64, f64)> {
         // One symbol cache for all of them: many instances of one symbol measure its art once.
         let symbols = doc.symbol_boxes();

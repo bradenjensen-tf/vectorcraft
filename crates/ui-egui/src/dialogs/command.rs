@@ -10,7 +10,7 @@ use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use serde_json::{Map, Value};
 
 use super::form;
-use super::host::{HeldOptions, open_held_with};
+use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
 
@@ -119,11 +119,12 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
     let setting = Setting::of(app);
     let fields = form::fields_of(&command_params(command, &params, setting), &params);
     let token = Arc::new(());
+    let canvas = preview_canvas(app);
     let dialog = {
         let (key, heading, opening) = (command.to_string(), heading_label(label), params.clone());
         HostedParamDialog::command(&ctx, command, fields, move |fields| {
             ParamDialog::command(key.clone(), heading.clone(), command_params(&key, &opening, setting))
-                .previews(previews)
+                .previews_on(previews, canvas)
                 .values(craft::ui::contract::Bind::bound(fields))
         })
         // The Preview box starts off, as production's dialogs did (#5360).
@@ -153,7 +154,9 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
 /// One pass of the open dialog, after the shell's: the rules that tie rows together, then the live preview. Never
 /// runs a command inside the dialog host's lock.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
-    let Some(mut open) = app.command_dialog.open.take() else { return };
+    let Some(mut open) = app.command_dialog.open.take() else {
+        return;
+    };
     step(app, &mut open);
     // Nothing the step runs opens a dialog; a holder set meanwhile is the newer one.
     if app.command_dialog.open.is_none() {
@@ -168,7 +171,9 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
     let Some(dialogs) = app.dialogs() else { return };
     let id = open.id;
     let seen = dialogs.with(|h| h.get_by_id::<HostedParamDialog>(id).map(|d| (d.fields().clone(), d.is_previewing())));
-    let Some((fields, previewing)) = seen else { return };
+    let Some((fields, previewing)) = seen else {
+        return;
+    };
     let params = command_params(&open.command, &open.opening, Setting::of(app));
     let mut json = form::json_of(&params, &fields);
     let mut sets: Vec<(&str, FieldValue)> = Vec::new();
@@ -224,7 +229,7 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
         open.preview.clone().commit(app, &open.command, value)
     } else {
         // A tool's click-to-size shape (Flare) goes on the active perspective plane while the grid shows.
-        let at = |x: &str, y: &str| Some(vectorcraft_geom::Point::new(value.get(x)?.as_f64()?, value.get(y)?.as_f64()?));
+        let at = |x: &str, y: &str| Some(craft_geom::Point::new(value.get(x)?.as_f64()?, value.get(y)?.as_f64()?));
         match at("cx", "cy").or_else(|| at("x", "y")).and_then(|pt| vectorcraft_engine::perspective_click(&app.session, &open.command, &value, pt)) {
             Some((c, p)) => app.run(&c, p),
             None => app.run(&open.command, value),
@@ -361,6 +366,7 @@ fn previews(command: &str, opening: &Map<String, Value>) -> bool {
         | crate::addons::cutting::BANNER
         | crate::addons::cutting::NEST
         | crate::addons::pathtools::BOUNDING_RECTANGLE
+        | crate::addons::pathtools::CENTERLINE
         | crate::addons::pathtools::BOUNDING_CIRCLE => true,
         _ => false,
     }
@@ -402,6 +408,7 @@ fn takes(command: &str, key: &str) -> bool {
 /// The parameters of the commands this dialog edits that are distances.
 fn lengths(command: &str) -> &'static [&'static str] {
     match command {
+        crate::addons::pathtools::CENTERLINE => &["tolerance", "minimumBranchLength"],
         "graph.create" => &["width", "height"],
         "shape.flare" => &["diameter", "pathLength"],
         "perspective.grid.set" => &["cell", "distance"],
@@ -425,6 +432,8 @@ fn lengths(command: &str) -> &'static [&'static str] {
 /// command has one: the field refuses a distance typed outside it.
 pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeInclusive<f64>> {
     match (command, key) {
+        (crate::addons::pathtools::CENTERLINE, "tolerance") => Some(0.01..=10.0),
+        (crate::addons::pathtools::CENTERLINE, "minimumBranchLength") => Some(0.0..=1_000_000.0),
         ("object.textWrap.options", "offset") => Some(vectorcraft_engine::TEXT_WRAP_OFFSET_RANGE),
         // The bounding shapes take an offset of 0 or more, and the command refuses one that takes
         // the shape past the canvas edge.
@@ -449,6 +458,7 @@ fn number_range(command: &str, key: &str) -> Option<std::ops::RangeInclusive<f64
 /// names isn't it (the rest follow, by name).
 fn order(command: &str) -> &'static [&'static str] {
     match command {
+        crate::addons::pathtools::CENTERLINE => &["tolerance", "minimumBranchLength", "keepOriginal", "variableWidth"],
         crate::addons::cutting::WEED => &["margin", "box", "direction", "count", "spacing", "gap", "weight", "swatch"],
         crate::addons::cutting::BANNER => {
             &["hem", "top", "right", "bottom", "left", "grommets", "spacing", "grommetInset", "diameter", "weight", "swatch"]
