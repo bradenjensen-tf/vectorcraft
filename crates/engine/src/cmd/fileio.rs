@@ -298,6 +298,8 @@ mod tests_jxlread;
 #[cfg(test)]
 mod tests_pdfx;
 #[cfg(test)]
+mod tests_pdfx_seams;
+#[cfg(test)]
 mod tests_psd;
 #[cfg(test)]
 mod tests_psdlayers;
