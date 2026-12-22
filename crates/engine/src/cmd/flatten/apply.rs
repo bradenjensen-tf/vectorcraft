@@ -1525,7 +1525,7 @@ fn split(
 /// When the region is too large for a single image, it is split into pixel-aligned tiles.
 /// An opaque image in a CMYK document holds the art's ink amounts (a CMYK TIFF), so its CMYK
 /// colours keep their numbers (#2160); other images are PNGs. Fails when an image can't be encoded.
-/// Opaque tiles each reach [`TILE_UNDER`] under the tiles drawn after them.
+/// Neighbouring opaque tiles overlap by [`TILE_UNDER`].
 fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<PathData>, o: &FlattenOptions) -> Result<Vec<Raster>> {
     let scale = ppi / 72.0;
     // Images with see-through pixels can't overlap: their edges would show twice.
@@ -1546,15 +1546,16 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
     Ok(rasters)
 }
 
-/// How far, in points, an opaque tile reaches under the tiles to its right and below it, which
-/// are drawn after it. An anti-aliased preview blends each image's edge pixel with what lies under
-/// it: where tiles only met, the paper showed through as a hairline. Two pixels of a 72 ppi preview.
+/// How far, in points, neighbouring opaque tiles overlap. An anti-aliased preview blends each
+/// image's edge pixel with what lies under it: where tiles only met, the paper showed through as a
+/// hairline. Overlapping, each tile's edge lies on whole pixels of the other, which holds the same
+/// pixels there. Two pixels of a 72 ppi preview.
 const TILE_UNDER: f64 = 2.0;
 
 /// Compute pixel-aligned tile rectangles for a region at a given scale.
 /// If the region fits within limits, returns a single tile.
 /// Otherwise splits into tiles that each fit within MAX_PIXELS and MAX_RASTER_SIDE, on one pixel
-/// grid; each reaches `under` pixels into the next tile to its right and below it.
+/// grid; each reaches `under` pixels into the next tile along x and along y.
 fn compute_tiles(rect: Rect, scale: f64, under: u64) -> Vec<Rect> {
     let px = 1.0 / scale;
     let rect = rect.inflate(px, px);

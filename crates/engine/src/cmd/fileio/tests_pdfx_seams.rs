@@ -1,8 +1,8 @@
 //! PDF/X-1a flattening of an area wider or taller than one image: the image tiles leave no seam
 //! in an anti-aliased preview. Each tile is a stack (the process image, then one tint image per
 //! spot ink), and a previewer blends each image's edge pixel with what lies below it. So at every
-//! seam the tile drawn first reaches under the next one, and each ink is drawn for all the tiles
-//! before the next ink: a tile's process image never lands on its neighbour's spot ink.
+//! seam neighbouring tiles overlap, and each ink is drawn for all the tiles before the next ink: a
+//! tile's process image never lands on its neighbour's spot ink.
 
 use serde_json::{Value, json};
 
@@ -10,8 +10,8 @@ use super::*;
 use craft_geom::Rect;
 use vectorcraft_doc::{Document, Node, NodeKind};
 
-/// How far, in points, the tile drawn first must reach under the next one: two pixels of a
-/// 72 ppi preview, so the seam pixel is covered in full at that size and larger.
+/// How far, in points, neighbouring tiles must overlap: two pixels of a 72 ppi preview, so the
+/// seam pixel is covered in full at that size and larger.
 const UNDER: f64 = 2.0;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -78,8 +78,8 @@ fn shared(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {
     a1.min(b1) - a0.max(b0)
 }
 
-/// Checks every pair of neighbouring tiles of `images`: the image drawn first reaches [`UNDER`]
-/// points under the other, and no image is drawn over a neighbour's image of a later ink.
+/// Checks every pair of neighbouring tiles of `images`: their images of one ink overlap by
+/// [`UNDER`] points, and no image is drawn over a neighbour's image of a later ink.
 /// → what is wrong.
 fn seam_faults(images: &[Drawn]) -> Vec<String> {
     let close = |a: f64, b: f64| (a - b).abs() < 0.5;
@@ -110,7 +110,7 @@ fn seam_faults(images: &[Drawn]) -> Vec<String> {
                 let (sa, sb) = (a.shown, b.shown);
                 let under = if across { shared(sa.x0, sa.x1, sb.x0, sb.x1) } else { shared(sa.y0, sa.y1, sb.y0, sb.y1) };
                 if under < UNDER - 1e-6 {
-                    wrong.push(format!("{:?} of the tile at {:?} reaches {under:.3} pt under the one at {:?}", a.ink, fa.origin(), fb.origin()));
+                    wrong.push(format!("{:?} of the tile at {:?} overlaps the one at {:?} by only {under:.3} pt", a.ink, fa.origin(), fb.origin()));
                 }
             }
         }
@@ -119,7 +119,7 @@ fn seam_faults(images: &[Drawn]) -> Vec<String> {
 }
 
 #[test]
-fn pdfx_1a_image_tiles_reach_under_their_neighbours_ink_by_ink() {
+fn pdfx_1a_image_tiles_overlap_their_neighbours_ink_by_ink() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 520, "height": 520, "colorMode": "cmyk"}));
