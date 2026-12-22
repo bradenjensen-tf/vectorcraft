@@ -1525,9 +1525,13 @@ fn split(
 /// When the region is too large for a single image, it is split into pixel-aligned tiles.
 /// An opaque image in a CMYK document holds the art's ink amounts (a CMYK TIFF), so its CMYK
 /// colours keep their numbers (#2160); other images are PNGs. Fails when an image can't be encoded.
+/// Opaque tiles each reach [`TILE_UNDER`] under the tiles drawn after them.
 fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<PathData>, o: &FlattenOptions) -> Result<Vec<Raster>> {
     let scale = ppi / 72.0;
-    let tiles = compute_tiles(rect, scale);
+    // Images with see-through pixels can't overlap: their edges would show twice.
+    let opaque = o.no_transparency.is_some() && clip.is_some() && !o.preserve_alpha;
+    let under = if opaque { (TILE_UNDER * scale).ceil() as u64 } else { 0 };
+    let tiles = compute_tiles(rect, scale, under);
 
     let mut rasters = vec![];
     for tile_rect in tiles {
@@ -1542,10 +1546,16 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
     Ok(rasters)
 }
 
+/// How far, in points, an opaque tile reaches under the tiles to its right and below it, which
+/// are drawn after it. An anti-aliased preview blends each image's edge pixel with what lies under
+/// it: where tiles only met, the paper showed through as a hairline. Two pixels of a 72 ppi preview.
+const TILE_UNDER: f64 = 2.0;
+
 /// Compute pixel-aligned tile rectangles for a region at a given scale.
 /// If the region fits within limits, returns a single tile.
-/// Otherwise splits into tiles that each fit within MAX_PIXELS and MAX_RASTER_SIDE.
-fn compute_tiles(rect: Rect, scale: f64) -> Vec<Rect> {
+/// Otherwise splits into tiles that each fit within MAX_PIXELS and MAX_RASTER_SIDE, on one pixel
+/// grid; each reaches `under` pixels into the next tile to its right and below it.
+fn compute_tiles(rect: Rect, scale: f64, under: u64) -> Vec<Rect> {
     let px = 1.0 / scale;
     let rect = rect.inflate(px, px);
 
@@ -1567,22 +1577,19 @@ fn compute_tiles(rect: Rect, scale: f64) -> Vec<Rect> {
         return vec![region];
     }
 
-    let tile_side = tile_size_for_budget(max_pixels, max_side);
-    let tile_pts = tile_side as f64 / scale;
-
-    let cols = ((rect.width() / tile_pts).ceil() as usize).max(1);
-    let rows = ((rect.height() / tile_pts).ceil() as usize).max(1);
+    // A tile with its reach under the next one still fits the budget.
+    let step = tile_size_for_budget(max_pixels, max_side) - under;
+    let cols = total_width_px.div_ceil(step).max(1);
+    let rows = total_height_px.div_ceil(step).max(1);
+    let at = |origin: f64, px: u64| origin + px as f64 / scale;
 
     let mut tiles = vec![];
     for row in 0..rows {
         for col in 0..cols {
-            let x0 = rect.x0 + col as f64 * tile_pts;
-            let y0 = rect.y0 + row as f64 * tile_pts;
-            let x1 = (x0 + tile_pts).min(rect.x1);
-            let y1 = (y0 + tile_pts).min(rect.y1);
-
-            let tile_rect = Rect::new(x0, y0, x0 + ((x1 - x0) * scale).ceil().max(1.0) / scale, y0 + ((y1 - y0) * scale).ceil().max(1.0) / scale);
-            tiles.push(tile_rect);
+            let (x0, y0) = (col * step, row * step);
+            let x1 = (x0 + step + under).min(total_width_px);
+            let y1 = (y0 + step + under).min(total_height_px);
+            tiles.push(Rect::new(at(rect.x0, x0), at(rect.y0, y0), at(rect.x0, x1), at(rect.y0, y1)));
         }
     }
 
@@ -2124,11 +2131,9 @@ pub(super) fn apply(d: &mut Document, sel: &mut vectorcraft_doc::Selection, plan
         // matching pixels instead of on what is behind the group.
         // raster_nodes returns the main CMYK image first, then spot tint images layered above it.
         // Multiple rasters are tiles covering the region together.
-        for r in f.rasters {
-            for node in raster_nodes(d, r) {
-                children.push(Arc::new(node));
-            }
-            rasterized += 1;
+        rasterized += f.rasters.len();
+        for node in raster_nodes(d, f.rasters) {
+            children.push(Arc::new(node));
         }
         // Type over several lines gives a group per line.
         let mut by_line: Vec<Vec<Arc<Node>>> = f.lines.as_ref().map_or(vec![], |l| vec![vec![]; l.bands.len()]);
@@ -2354,12 +2359,49 @@ fn kept_seen(n: &Node) {
 #[cfg(not(test))]
 fn kept_seen(_: &Node) {}
 
-/// Create nodes from a raster: the main image and any spot tint images.
-/// All images in the same tile share a single clip group (if clipped) to avoid
-/// repeating the clip path once per image.
-/// Spot images use colorize to output as Separation colorspaces with overprint.
-fn raster_nodes(d: &mut Document, r: Raster) -> Vec<Node> {
-    // Collect all images for this tile (main + spots) so they can share one clip group
+/// Create nodes from the rasters (tiles) of one area: each tile's main image and any spot tint
+/// images. The images of one tile share a single clip group (if clipped) to avoid repeating the
+/// clip path once per image. With several tiles, each ink is drawn for every tile before the next
+/// ink (the main images first, then each spot ink), each in its tile's clip: an anti-aliased
+/// preview blends the edge pixel of an image with what lies under it, so a tile's main image
+/// drawn on its neighbour's spot ink left a light hairline along the seam.
+fn raster_nodes(d: &mut Document, rasters: Vec<Raster>) -> Vec<Node> {
+    let mut tiles: Vec<_> = rasters.into_iter().map(|r| tile_images(d, r)).collect();
+    if let [(clip, images)] = &mut tiles[..] {
+        return clipped(d, clip.take(), images.drain(..).map(|(_, n)| n).collect());
+    }
+    let mut inks: Vec<Option<String>> = vec![];
+    for (ink, _) in tiles.iter().flat_map(|(_, images)| images) {
+        if !inks.contains(ink) {
+            inks.push(ink.clone());
+        }
+    }
+    let mut out = vec![];
+    for ink in &inks {
+        for (clip, images) in &mut tiles {
+            let mine: Vec<Node> = images.extract_if(.., |(i, _)| i == ink).map(|(_, n)| n).collect();
+            if !mine.is_empty() {
+                out.extend(clipped(d, clip.clone(), mine));
+            }
+        }
+    }
+    out
+}
+
+/// `images` in one clip group clipped by `clip`; as they are without one.
+fn clipped(d: &mut Document, clip: Option<PathData>, images: Vec<Node>) -> Vec<Node> {
+    match clip {
+        Some(path) if !images.is_empty() => {
+            let children: Vec<Arc<Node>> = images.into_iter().map(Arc::new).collect();
+            vec![crate::cmd::rasterfx::clip_group_multi(d, path, FillRule::NonZero, children)]
+        }
+        _ => images,
+    }
+}
+
+/// The images of tile `r` for `d`, each with the spot ink it paints (`None`: the main image), and
+/// the tile's clip.
+fn tile_images(d: &mut Document, r: Raster) -> (Option<PathData>, Vec<(Option<String>, Node)>) {
     let mut images = vec![];
 
     // Main CMYK image
@@ -2377,7 +2419,7 @@ fn raster_nodes(d: &mut Document, r: Raster) -> Vec<Node> {
             pixels: None,
         })),
     );
-    images.push(image);
+    images.push((None, image));
 
     // Spot tint images: each is a grayscale image colorized with the spot color
     // Output: the coverage shows where the ink goes, colorize makes it print as that spot
@@ -2411,19 +2453,9 @@ fn raster_nodes(d: &mut Document, r: Raster) -> Vec<Node> {
         for item in &mut spot_image.appearance.items {
             *item.overprint_mut() = true;
         }
-        images.push(spot_image);
+        images.push((Some(spot.name), spot_image));
     }
-
-    // If there's a clip, wrap all images in a single shared clip group
-    match r.clip {
-        Some(path) if !images.is_empty() => {
-            // Create a clip group containing all images for this tile
-            let children: Vec<Arc<Node>> = images.into_iter().map(Arc::new).collect();
-            let clip_group = crate::cmd::rasterfx::clip_group_multi(d, path, FillRule::NonZero, children);
-            vec![clip_group]
-        }
-        _ => images,
-    }
+    (r.clip, images)
 }
 
 /// Do what [`Kept`] `k` found to its object of `d` (`brushes`: the document's brushes, for the
