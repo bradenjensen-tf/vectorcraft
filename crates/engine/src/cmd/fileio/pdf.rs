@@ -812,7 +812,7 @@ fn flattener_options(cmd: &str, set: &PdfSettings, p: &Value) -> Result<Option<F
 /// alpha, and discarded overprints are dropped. Layers the pages leave out (non-printing ones, unless asked
 /// for) are left out of the flattening, hidden. → the document to write (`None`: `doc` as it is)
 /// and whether its transparency was flattened and a gradient or mesh went into an image.
-fn flatten_for(
+pub(super) fn flatten_for(
     cmd: &str,
     doc: &Document,
     set: &PdfSettings,
