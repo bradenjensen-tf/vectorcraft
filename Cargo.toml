@@ -151,7 +151,8 @@ rustix = { version = "1.1", default-features = false }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 # Zstandard encoder (C library bindings, BSD-3-Clause): better compression for the AI editing data.
 # Not available on wasm32 (falls back to ruzstd there).
-zstd = { version = "0.14", default-features = false }
+# `zstdmt`: the editing copies are compressed on a worker thread per processor.
+zstd = { version = "0.14", default-features = false, features = ["zstdmt"] }
 # vectorcraft-doc's CMYK TIFF reader and writer (src/cmyk.rs) still use `tiff`. `zune-jpeg` and
 # `hayro-ccitt` are only the references tests compare craft-image-codecs' CMYK JPEG inks and
 # craft-stream-codecs' Group 3 rows with (vectorcraft-doc's and vectorcraft-engine's dev-dependencies).

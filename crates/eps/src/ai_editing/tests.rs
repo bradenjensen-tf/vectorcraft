@@ -15682,7 +15682,7 @@ fn a_cut_clipping_object_without_room_for_its_mask_gets_no_carrier() {
 }
 
 /// A document with ~20k paths at varying opacities compresses well: the Zstandard-compressed
-/// private data is no more than 25% of the uncompressed program size (level 9 gives ~8%).
+/// private data is no more than 25% of the uncompressed program size (level 16 gives under 8%).
 /// Wasm uses ruzstd's fastest level, which does not reach this ratio.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
@@ -15700,7 +15700,7 @@ fn many_paths_compress_well() {
     let out = export_ai_editing(&doc, &opts()).unwrap();
     let (p, _) = private_data(&doc, &opts()).unwrap();
     // The compressed data should be much smaller than the uncompressed program.
-    // With zstd level 9, we get ~8% ratio; ruzstd Fastest gives ~40%.
+    // With zstd level 16, we get under 8%; ruzstd Fastest gives ~40%.
     // We allow up to 25% to give headroom for different platforms.
     let compressed_len = p.data.len() - ZSTD_MARKER.len();
     let uncompressed_len = out.program.len();
